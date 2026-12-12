@@ -1,0 +1,26 @@
+[package]
+name = "lookout"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Your other computers and clusters next to your Mac: processes, disks and findings over ssh, and Kubernetes (EKS, AKS, GKE) over kubectl, read only, many at once"
+license = "MIT"
+keywords = ["ssh", "kubernetes", "monitoring", "eks", "remote"]
+categories = ["command-line-utilities", "development-tools"]
+repository = "https://github.com/7ucardie/Lookout"
+
+[[bin]]
+name = "lookout-cli"
+path = "src/bin/lookout-cli.rs"
+
+[dependencies]
+# The same eframe as Patina and its apps: two versions of egui cannot share a window.
+eframe = "0.38.0"
+egui_extras = { version = "0.38.0", default-features = false }
+# The suite's command lines and kubectl answer in JSON; Lookout reads it and knows none of their code.
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

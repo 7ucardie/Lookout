@@ -1,0 +1,977 @@
+//! Lookout's window, on its own or as a section of Patina: the list of computers and clusters on the
+//! left, the chosen view of the chosen one (or of all connected ones) on the right. Every target that
+//! is connected has its own session on a thread; the window only shows their last answers.
+
+use crate::command::{self, Run};
+use crate::menu::{Menu, MenuItem};
+use crate::session::{Msg, Problem, Session};
+use crate::targets::{self, Kind, Target};
+use crate::views::{self, Table, View};
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+const REFRESH_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
+const EVERY: Duration = Duration::from_secs(5);
+
+/// A request for another app of the suite. Lookout raises none yet: what it shows lives on another
+/// machine, where the Mac's own apps cannot follow. The type is here so Patina builds against it like
+/// every other app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    All,
+    One(String),
+}
+
+/// One thing the user can do with a target. The right-click menu, the Target menu and the buttons
+/// above the view are built from this one list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Connect,
+    Disconnect,
+    Refresh,
+    CopyAddress,
+    Remove,
+}
+
+/// The actions for a target, with their labels and whether they can be used now. Plain, so tested.
+pub fn item_actions(connected: bool) -> Vec<(Action, &'static str, bool)> {
+    vec![
+        (Action::Connect, "Connect", !connected),
+        (Action::Disconnect, "Disconnect", connected),
+        (Action::Refresh, "Refresh", connected),
+        (Action::CopyAddress, "Copy Address", true),
+        (Action::Remove, "Remove from List", true),
+    ]
+}
+
+struct Entry {
+    result: Result<Table, Problem>,
+    at: Instant,
+}
+
+/// The Add sheet. Contexts come from kubectl on a thread.
+#[derive(Default)]
+struct Add {
+    kube: bool,
+    name: String,
+    host: String,
+    via: String,
+    context: String,
+    contexts: Option<Result<Vec<String>, String>>,
+    asked: bool,
+    error: Option<String>,
+}
+
+pub struct App {
+    embedded: bool,
+    run: Arc<dyn Run>,
+    targets: Vec<Target>,
+    bad_lines: Vec<String>,
+    sessions: HashMap<String, Session>,
+    data: HashMap<(String, View), Entry>,
+    selection: Selection,
+    view: View,
+    query: String,
+    sort: Option<(usize, bool)>,
+    add: Option<Add>,
+    contexts_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    wake: egui::Context,
+    note: Option<String>,
+}
+
+impl App {
+    /// For use inside another window (the Patina suite).
+    pub fn embedded(ctx: &egui::Context) -> Self {
+        Self::new(ctx, Arc::new(command::System::default()), true)
+    }
+
+    pub fn new(ctx: &egui::Context, run: Arc<dyn Run>, embedded: bool) -> Self {
+        let (targets, bad_lines) = targets::load();
+        let (tx, rx) = channel();
+        App {
+            embedded,
+            run,
+            selection: targets
+                .first()
+                .map_or(Selection::All, |t| Selection::One(t.name.clone())),
+            view: targets
+                .first()
+                .map_or(View::Overview, |t| views::views_for(&t.kind)[0]),
+            targets,
+            bad_lines,
+            sessions: HashMap::new(),
+            data: HashMap::new(),
+            query: String::new(),
+            sort: None,
+            add: None,
+            contexts_rx: None,
+            tx,
+            rx,
+            wake: ctx.clone(),
+            note: None,
+        }
+    }
+
+    /// Lookout raises no links yet; Patina asks anyway, like every app.
+    pub fn take_links(&mut self) -> Vec<Link> {
+        Vec::new()
+    }
+
+    pub fn show_search(&mut self, text: &str) {
+        self.query = text.to_string();
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        self.embedded
+    }
+
+    fn target(&self, name: &str) -> Option<&Target> {
+        self.targets.iter().find(|t| t.name == name)
+    }
+
+    fn selected_target(&self) -> Option<&Target> {
+        match &self.selection {
+            Selection::One(n) => self.target(n),
+            Selection::All => None,
+        }
+    }
+
+    pub fn connect(&mut self, name: &str) {
+        let Some(t) = self.target(name).cloned() else {
+            return;
+        };
+        if self.sessions.contains_key(name) {
+            return;
+        }
+        let wake = self.wake.clone();
+        let s = Session::start(
+            t,
+            self.run.clone(),
+            self.tx.clone(),
+            move || wake.request_repaint(),
+            EVERY,
+        );
+        self.sessions.insert(name.to_string(), s);
+    }
+
+    pub fn disconnect(&mut self, name: &str) {
+        self.sessions.remove(name);
+        self.data.retain(|(t, _), _| t != name);
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, name: &str, action: Action) {
+        match action {
+            Action::Connect => self.connect(name),
+            Action::Disconnect => self.disconnect(name),
+            Action::Refresh => {
+                if let Some(s) = self.sessions.get(name) {
+                    s.refresh();
+                }
+            }
+            Action::CopyAddress => {
+                if let Some(t) = self.target(name) {
+                    ctx.copy_text(t.address());
+                }
+            }
+            Action::Remove => {
+                self.disconnect(name);
+                self.targets.retain(|t| t.name != name);
+                if self.selection == Selection::One(name.to_string()) {
+                    self.selection = Selection::All;
+                }
+                self.save();
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = targets::save(&self.targets) {
+            self.note = Some(format!("Could not save the list: {e}"));
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(Msg::Got {
+            target,
+            view,
+            result,
+        }) = self.rx.try_recv()
+        {
+            if self.sessions.contains_key(&target) {
+                self.data.insert(
+                    (target, view),
+                    Entry {
+                        result,
+                        at: Instant::now(),
+                    },
+                );
+            }
+        }
+        if let Some(rx) = &self.contexts_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            if let Some(add) = &mut self.add {
+                add.contexts = Some(r);
+            }
+            self.contexts_rx = None;
+        }
+    }
+
+    /// The views that should be on screen: what each session keeps fresh.
+    fn wanted(&self, active: bool) -> HashMap<String, Vec<View>> {
+        let mut out: HashMap<String, Vec<View>> = HashMap::new();
+        if !active {
+            return out;
+        }
+        for t in &self.targets {
+            let on = match &self.selection {
+                Selection::One(n) => *n == t.name,
+                Selection::All => views::views_for(&t.kind).contains(&self.view),
+            };
+            if on && views::views_for(&t.kind).contains(&self.view) {
+                out.entry(t.name.clone()).or_default().push(self.view);
+            }
+        }
+        out
+    }
+
+    /// Background work for every frame. Off screen, every session idles: nothing is asked.
+    pub fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        self.poll();
+        let wanted = self.wanted(active);
+        for (name, s) in &self.sessions {
+            s.want(wanted.get(name).map_or(&[][..], Vec::as_slice));
+        }
+        if active && ctx.input_mut(|i| i.consume_shortcut(&REFRESH_KEY)) {
+            for s in self.sessions.values() {
+                s.refresh();
+            }
+        }
+    }
+
+    /// The views the top bar offers for the selection.
+    fn offered(&self) -> Vec<View> {
+        match self.selected_target() {
+            Some(t) => views::views_for(&t.kind).to_vec(),
+            None => views::ALL
+                .into_iter()
+                .filter(|v| {
+                    self.targets.iter().any(|t| {
+                        self.sessions.contains_key(&t.name) && views::views_for(&t.kind).contains(v)
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn select(&mut self, s: Selection) {
+        self.selection = s;
+        let offered = self.offered();
+        if !offered.contains(&self.view)
+            && let Some(v) = offered.first()
+        {
+            self.view = *v;
+        }
+        self.sort = None;
+    }
+
+    pub fn menus(&self) -> Vec<Menu> {
+        let item = MenuItem::action;
+        let mut target = Vec::new();
+        match self.selected_target() {
+            Some(t) => {
+                let connected = self.sessions.contains_key(&t.name);
+                for (i, (_, label, enabled)) in item_actions(connected).into_iter().enumerate() {
+                    if i == 4 {
+                        target.push(MenuItem::Separator);
+                    }
+                    target.push(item(&format!("target.{i}"), label).enabled(enabled));
+                }
+            }
+            None => target.push(item("target.none", "Select a Target").enabled(false)),
+        }
+        let view = self
+            .offered()
+            .into_iter()
+            .map(|v| item(&format!("view.{}", v.key()), v.name()).checked(v == self.view))
+            .collect();
+        vec![
+            Menu {
+                title: "File".into(),
+                items: vec![
+                    item("file.add", "Add Computer or Cluster…"),
+                    item("file.refresh", "Refresh")
+                        .shortcut(REFRESH_KEY)
+                        .enabled(!self.sessions.is_empty()),
+                ],
+            },
+            Menu {
+                title: "View".into(),
+                items: view,
+            },
+            Menu {
+                title: "Target".into(),
+                items: target,
+            },
+        ]
+    }
+
+    pub fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        if id == "file.add" {
+            self.add = Some(Add::default());
+        } else if id == "file.refresh" {
+            for s in self.sessions.values() {
+                s.refresh();
+            }
+        } else if let Some(v) = id.strip_prefix("view.").and_then(View::from_key) {
+            self.view = v;
+            self.sort = None;
+        } else if let Some(i) = id
+            .strip_prefix("target.")
+            .and_then(|i| i.parse::<usize>().ok())
+            && let Some(t) = self.selected_target().map(|t| t.name.clone())
+        {
+            let connected = self.sessions.contains_key(&t);
+            if let Some((action, _, true)) = item_actions(connected).into_iter().nth(i) {
+                self.apply(ctx, &t, action);
+            }
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut todo: Option<(String, Action)> = None;
+        self.list(ui, &mut todo);
+        self.top_bar(ui, &mut todo);
+        self.status_bar(ui);
+        egui::CentralPanel::default().show(ui, |ui| self.body(ui, &mut todo));
+        if let Some((name, a)) = todo {
+            self.apply(&ctx, &name, a);
+        }
+        self.add_sheet(&ctx);
+    }
+
+    fn state(&self, name: &str) -> (&'static str, egui::Color32, egui::Color32) {
+        let ok = egui::Color32::from_rgb(0x3f, 0xa3, 0x6a);
+        let warn = egui::Color32::from_rgb(0xd0, 0x8a, 0x2c);
+        let bad = egui::Color32::from_rgb(0xd0, 0x4a, 0x3a);
+        let off = egui::Color32::GRAY;
+        if !self.sessions.contains_key(name) {
+            return ("not connected", off, off);
+        }
+        let mut last: Option<&Entry> = None;
+        for ((t, _), e) in &self.data {
+            if t == name && last.is_none_or(|l| e.at > l.at) {
+                last = Some(e);
+            }
+        }
+        match last.map(|e| &e.result) {
+            None => ("connecting…", warn, warn),
+            Some(Ok(_)) => ("connected", ok, ok),
+            Some(Err(p)) if p.denied.is_some() => ("refused", bad, bad),
+            Some(Err(p)) if p.missing.is_some() => ("connected, a CLI is missing", warn, warn),
+            Some(Err(_)) => ("failed", bad, bad),
+        }
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui, todo: &mut Option<(String, Action)>) {
+        egui::Panel::left("lookout-list")
+            .resizable(true)
+            .default_size(230.0)
+            .min_size(180.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Computers and clusters");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+").on_hover_text("Add a computer or cluster").clicked() {
+                            self.add = Some(Add::default());
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let connected = self.sessions.len();
+                if ui
+                    .selectable_label(
+                        self.selection == Selection::All,
+                        format!("All connected ({connected})"),
+                    )
+                    .clicked()
+                {
+                    self.select(Selection::All);
+                }
+                ui.separator();
+                if self.targets.is_empty() {
+                    ui.weak("Nothing yet. Add a computer you reach with ssh, or a kubectl context (EKS, AKS, GKE or any cluster).");
+                }
+                let names: Vec<(String, String)> =
+                    self.targets.iter().map(|t| (t.name.clone(), t.address())).collect();
+                for (name, address) in names {
+                    let (word, dot, _) = self.state(&name);
+                    let selected = self.selection == Selection::One(name.clone());
+                    let r = ui
+                        .horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").color(dot)).on_hover_text(word);
+                            ui.vertical(|ui| {
+                                let r = ui.selectable_label(selected, &name);
+                                ui.label(egui::RichText::new(&address).small().weak());
+                                r
+                            })
+                            .inner
+                        })
+                        .inner;
+                    if r.clicked() {
+                        self.select(Selection::One(name.clone()));
+                    }
+                    if r.double_clicked() && !self.sessions.contains_key(&name) {
+                        *todo = Some((name.clone(), Action::Connect));
+                    }
+                    let is_on = self.sessions.contains_key(&name);
+                    r.context_menu(|ui| {
+                        for (i, (action, label, enabled)) in item_actions(is_on).into_iter().enumerate() {
+                            if i == 4 {
+                                ui.separator();
+                            }
+                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                *todo = Some((name.clone(), action));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if !self.bad_lines.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} line(s) of the list could not be read and were left out",
+                            self.bad_lines.len()
+                        ))
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(self.bad_lines.join("\n"));
+                }
+            });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, todo: &mut Option<(String, Action)>) {
+        egui::Panel::top("lookout-top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for v in self.offered() {
+                    if ui.selectable_label(self.view == v, v.name()).clicked() {
+                        self.view = v;
+                        self.sort = None;
+                    }
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Search")
+                        .desired_width(180.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(t) = self.selected_target() {
+                        let name = t.name.clone();
+                        let connected = self.sessions.contains_key(&name);
+                        for (action, label, enabled) in
+                            item_actions(connected).into_iter().take(3).rev()
+                        {
+                            if enabled && ui.button(label).clicked() {
+                                *todo = Some((name.clone(), action));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("lookout-status").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(t) = self.selected_target() {
+                    let (word, _, color) = self.state(&t.name);
+                    ui.label(egui::RichText::new(word).color(color));
+                    if let Some(e) = self.data.get(&(t.name.clone(), self.view)) {
+                        ui.weak(format!("· asked {} s ago", e.at.elapsed().as_secs()));
+                    }
+                } else {
+                    ui.weak(format!("{} connected", self.sessions.len()));
+                }
+                ui.weak("· only reads: no exec, no changes");
+                if let Some(n) = &self.note {
+                    ui.label(egui::RichText::new(n).color(ui.visuals().warn_fg_color));
+                }
+            });
+        });
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, todo: &mut Option<(String, Action)>) {
+        match self.selection.clone() {
+            Selection::One(name) => {
+                if !self.sessions.contains_key(&name) {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        ui.weak(match self.target(&name) {
+                            Some(t) => format!(
+                                "{name} is not connected. It is reached with {}.",
+                                t.address()
+                            ),
+                            None => "Choose a computer or cluster.".into(),
+                        });
+                        ui.add_space(8.0);
+                        if self.target(&name).is_some() && ui.button("Connect").clicked() {
+                            *todo = Some((name.clone(), Action::Connect));
+                        }
+                    });
+                    return;
+                }
+                match self.data.get(&(name.clone(), self.view)).map(|e| &e.result) {
+                    None => {
+                        ui.centered_and_justified(|ui| {
+                            ui.spinner();
+                        });
+                    }
+                    Some(Err(p)) => problem(ui, p),
+                    Some(Ok(t)) => {
+                        let t = t.clone();
+                        self.table(ui, &t);
+                    }
+                }
+            }
+            Selection::All => {
+                let mut parts: Vec<(String, Table)> = Vec::new();
+                let mut problems: Vec<(String, String)> = Vec::new();
+                for t in &self.targets {
+                    if !self.sessions.contains_key(&t.name) {
+                        continue;
+                    }
+                    match self
+                        .data
+                        .get(&(t.name.clone(), self.view))
+                        .map(|e| &e.result)
+                    {
+                        Some(Ok(table)) => parts.push((t.name.clone(), table.clone())),
+                        Some(Err(p)) => problems.push((
+                            t.name.clone(),
+                            p.denied.as_ref().map_or(p.text.clone(), |d| d.title()),
+                        )),
+                        None => {}
+                    }
+                }
+                if self.sessions.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak(
+                            "Connect one or more computers or clusters to see them side by side.",
+                        );
+                    });
+                    return;
+                }
+                for (name, text) in &problems {
+                    ui.label(
+                        egui::RichText::new(format!("{name}: {}", first_line(text)))
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                }
+                let refs: Vec<(&str, &Table)> =
+                    parts.iter().map(|(n, t)| (n.as_str(), t)).collect();
+                let merged = views::merge(&refs);
+                self.table(ui, &merged);
+            }
+        }
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, t: &Table) {
+        if let Some(note) = &t.note {
+            ui.weak(note);
+        }
+        let mut rows = views::filter(t, &self.query);
+        if let Some((col, desc)) = self.sort {
+            views::sort_rows(&mut rows, col, t.numeric.contains(&col), desc);
+        }
+        if rows.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.weak(if t.rows.is_empty() {
+                    "Nothing here."
+                } else {
+                    "Nothing matches the search."
+                });
+            });
+            return;
+        }
+        use egui_extras::{Column, TableBuilder};
+        ui.style_mut().interaction.selectable_labels = false;
+        let n = t.columns.len();
+        let mut b = TableBuilder::new(ui).striped(true).resizable(true);
+        for i in 0..n {
+            b = b.column(if i + 1 == n {
+                Column::remainder().clip(true)
+            } else {
+                Column::auto().at_least(50.0).clip(true)
+            });
+        }
+        let mut clicked = None;
+        // The overview is label and value: no header to sort by.
+        let height = if t.columns.iter().all(String::is_empty) {
+            0.0
+        } else {
+            22.0
+        };
+        b.header(height, |mut h| {
+            for (i, c) in t.columns.iter().enumerate() {
+                h.col(|ui| {
+                    let arrow = match self.sort {
+                        Some((s, true)) if s == i => " ▼",
+                        Some((s, false)) if s == i => " ▲",
+                        _ => "",
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(format!("{c}{arrow}")).strong())
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(22.0, rows.len(), |mut row| {
+                let r = rows[row.index()];
+                for (i, cell) in r.iter().enumerate() {
+                    row.col(|ui| {
+                        if t.numeric.contains(&i) {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(cell);
+                                },
+                            );
+                        } else {
+                            ui.add(egui::Label::new(cell).truncate());
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(i) = clicked {
+            self.sort = match self.sort {
+                Some((s, d)) if s == i => Some((i, !d)),
+                _ => Some((i, t.numeric.contains(&i))),
+            };
+        }
+    }
+
+    fn add_sheet(&mut self, ctx: &egui::Context) {
+        let Some(add) = &mut self.add else {
+            return;
+        };
+        if add.kube && !add.asked {
+            add.asked = true;
+            let (tx, rx) = channel();
+            let (run, wake) = (self.run.clone(), self.wake.clone());
+            std::thread::spawn(move || {
+                let r = run
+                    .run(&command::kube_contexts_argv())
+                    .map(|o| command::parse_contexts(&o));
+                let _ = tx.send(r);
+                wake.request_repaint();
+            });
+            self.contexts_rx = Some(rx);
+        }
+        let mut done: Option<bool> = None;
+        egui::Modal::new(egui::Id::unique("lookout-add")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Add a computer or cluster");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut add.kube, false, "Computer (ssh)");
+                ui.selectable_value(&mut add.kube, true, "Cluster (kubectl)");
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("lookout-add-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut add.name);
+                ui.end_row();
+                if add.kube {
+                    ui.label("Context");
+                    match &add.contexts {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.weak("Asking kubectl…");
+                            });
+                        }
+                        Some(Ok(list)) if !list.is_empty() => {
+                            egui::ComboBox::from_id_salt("lookout-context")
+                                .selected_text(if add.context.is_empty() { "Choose…" } else { add.context.as_str() })
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for c in list {
+                                        ui.selectable_value(&mut add.context, c.clone(), c);
+                                    }
+                                });
+                        }
+                        Some(_) => {
+                            ui.text_edit_singleline(&mut add.context);
+                        }
+                    }
+                    ui.end_row();
+                } else {
+                    ui.label("Host");
+                    ui.add(egui::TextEdit::singleline(&mut add.host).hint_text("devbox or user@host"));
+                    ui.end_row();
+                    ui.label("Through");
+                    ui.add(egui::TextEdit::singleline(&mut add.via).hint_text("jump host or proxy (optional)"));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(if add.kube {
+                    "EKS: aws eks update-kubeconfig. AKS: az aks get-credentials. GKE: gcloud container clusters get-credentials. Lookout only runs kubectl get."
+                } else {
+                    "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs redline-cli, rustdu-cli and scout-cli if they are installed."
+                })
+                .small()
+                .weak(),
+            );
+            if let Some(e) = &add.error {
+                ui.label(egui::RichText::new(e).color(ui.visuals().error_fg_color));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Add and Connect").clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                let name = add.name.trim().to_string();
+                let t = Target {
+                    name: if name.is_empty() {
+                        if add.kube {
+                            add.context.trim().into()
+                        } else {
+                            add.host.trim().into()
+                        }
+                    } else {
+                        name
+                    },
+                    kind: if add.kube {
+                        Kind::Kube {
+                            context: add.context.trim().into(),
+                        }
+                    } else {
+                        Kind::Ssh {
+                            host: add.host.trim().into(),
+                            via: Some(add.via.trim().to_string()).filter(|v| !v.is_empty()),
+                        }
+                    },
+                };
+                let taken = self.targets.iter().any(|o| o.name == t.name);
+                match targets::check(&t) {
+                    Err(e) => add.error = Some(e),
+                    Ok(()) if taken => add.error = Some("That name is already in the list".into()),
+                    Ok(()) => {
+                        let name = t.name.clone();
+                        self.targets.push(t);
+                        self.add = None;
+                        self.save();
+                        self.connect(&name);
+                        self.select(Selection::One(name));
+                    }
+                }
+            }
+            Some(false) => self.add = None,
+            None => {}
+        }
+    }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+/// A view that could not be shown: a refusal gets its layer and who can change it.
+fn problem(ui: &mut egui::Ui, p: &Problem) {
+    ui.add_space(12.0);
+    if let Some(d) = &p.denied {
+        ui.heading(egui::RichText::new(d.title()).color(ui.visuals().error_fg_color));
+        ui.add_space(4.0);
+        ui.label(d.meaning());
+        ui.add_space(6.0);
+        egui::Grid::new("lookout-denied")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                let mut row = |k: &str, v: &Option<String>| {
+                    if let Some(v) = v {
+                        ui.weak(k);
+                        ui.add(egui::Label::new(egui::RichText::new(v).monospace()).wrap());
+                        ui.end_row();
+                    }
+                };
+                row("Who", &d.who);
+                row("Wanted", &d.action);
+                row("On", &d.resource);
+                row("Rule", &d.policy);
+                let kind = match d.explicit {
+                    Some(true) => Some("a rule says no (explicit deny)".to_string()),
+                    Some(false) => Some("nothing allows it (no grant)".to_string()),
+                    None => None,
+                };
+                row("How", &kind);
+            });
+    } else if let Some(cli) = &p.missing {
+        ui.heading(format!("{cli} is not installed on this computer"));
+        ui.add_space(4.0);
+        let app = match cli.as_str() {
+            "redline-cli" => "Redline",
+            "rustdu-cli" => "RustDU",
+            _ => "Scout",
+        };
+        ui.label("Install it there once, for the user Lookout logs in as:");
+        ui.monospace(format!(
+            "cargo install --git https://github.com/7ucardie/{app} --bin {cli}"
+        ));
+    } else {
+        ui.heading(egui::RichText::new("Could not ask").color(ui.visuals().warn_fg_color));
+    }
+    ui.add_space(8.0);
+    ui.collapsing("What the tool said", |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(&p.text).monospace().small()).wrap());
+    });
+}
+
+/// Lookout on its own.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Lookout")
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([760.0, 420.0])
+            .with_app_id("lookout")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/lookout.png"))
+                    .expect("bundled icon is a valid png"),
+            ),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Lookout",
+        opts,
+        Box::new(|cc| {
+            Ok(Box::new(Window(App::new(
+                &cc.egui_ctx,
+                Arc::new(command::System::default()),
+                false,
+            ))))
+        }),
+    )?;
+    Ok(())
+}
+
+struct Window(App);
+
+impl eframe::App for Window {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.0.logic(ctx, true);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.ui(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Never;
+    impl Run for Never {
+        fn run(&self, _: &[String]) -> Result<String, String> {
+            Err("not in tests".into())
+        }
+    }
+
+    fn app() -> App {
+        let mut a = App::new(&egui::Context::default(), Arc::new(Never), true);
+        a.targets = vec![
+            Target {
+                name: "devbox".into(),
+                kind: Kind::Ssh {
+                    host: "devbox".into(),
+                    via: None,
+                },
+            },
+            Target {
+                name: "prod".into(),
+                kind: Kind::Kube {
+                    context: "prod".into(),
+                },
+            },
+        ];
+        a
+    }
+
+    #[test]
+    fn the_actions_follow_the_connection() {
+        let off = item_actions(false);
+        let on = item_actions(true);
+        assert_eq!(off.len(), on.len());
+        assert!(off[0].2 && !off[1].2 && !off[2].2);
+        assert!(!on[0].2 && on[1].2 && on[2].2);
+        assert_eq!(off.last().unwrap().1, "Remove from List");
+    }
+
+    #[test]
+    fn the_target_menu_is_the_same_list_as_the_right_click_menu() {
+        let mut a = app();
+        a.select(Selection::One("devbox".into()));
+        let menus = a.menus();
+        let target = &menus.iter().find(|m| m.title == "Target").unwrap().items;
+        let labels: Vec<&str> = target
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<&str> = item_actions(false).iter().map(|(_, l, _)| *l).collect();
+        assert_eq!(labels, want);
+        let ids = crate::menu::ids(&menus);
+        assert!(ids.contains(&"view.processes") && !ids.contains(&"view.pods"));
+    }
+
+    #[test]
+    fn only_what_is_on_screen_is_asked_for() {
+        let mut a = app();
+        a.select(Selection::One("prod".into()));
+        assert_eq!(a.view, View::Nodes);
+        let w = a.wanted(true);
+        assert_eq!(w.get("prod"), Some(&vec![View::Nodes]));
+        assert!(!w.contains_key("devbox"));
+        assert!(a.wanted(false).is_empty());
+        a.selection = Selection::All;
+        a.view = View::Processes;
+        let w = a.wanted(true);
+        assert_eq!(w.get("devbox"), Some(&vec![View::Processes]));
+        assert!(!w.contains_key("prod"));
+    }
+}

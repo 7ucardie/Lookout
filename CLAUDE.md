@@ -1,0 +1,48 @@
+# Lookout
+
+The user's other computers and clusters next to their Mac, many at once: Rust (edition 2024), the same
+stack as [Redline](https://github.com/7ucardie/Redline). A library with a window (`lookout`, and
+`App::embedded` for Patina) and `lookout-cli`.
+
+## Checks
+
+Run all three before saying a change works, and quote their result:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+They run on macOS and Linux alike: Lookout runs `ssh` and `kubectl` and reads what they print, and
+the tests use a fake `command::Run` and fixtures. Keep parsing in plain functions with a fixture test:
+`targets::parse`, `render`, `check`, `command::quote`, `ssh_argv`, `kubectl_argv`, `parse_contexts`,
+`search_path`, `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
+`sort_rows`, `denied::explain` (a fixture per cloud and layer), `session::fetch`, `cli::parse`,
+`answer`, and for the window `item_actions`, `wanted`, `menus`. Fixtures use documentation addresses
+(192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::), example.com and account 111122223333, never real
+ones.
+
+## Rules
+
+- Lookout only reads. The command lines are fixed in `views::argv`: the suite's CLIs over ssh (never
+  `--args`) and `kubectl get`. `command::kubectl_argv` refuses every verb but `get` and `top`, so
+  `exec`, `delete`, `scale` and `apply` can never run, whoever asks.
+- It reaches a target only through the user's own tools (`ssh`, `kubectl` and the cloud CLIs kubectl
+  calls for a token), so their config, keys, proxies and logins apply. Lookout stores no secret and
+  never asks for a password: ssh runs with `BatchMode=yes`.
+- A host, jump host or context never starts with `-` and has no control character (`targets::check`),
+  so it cannot pass for an option; words for the remote shell go through `command::quote`.
+- Nothing leaves the Mac but these commands to the targets the user added. No lookup online of its own.
+- The window never waits: each connected target has a `session::Session` on its own thread, asking
+  only for the views on screen (and once on connecting); off screen every session idles.
+- A refusal is explained by `denied::explain`: which layer refused (the user's role, an
+  organization rule such as an AWS SCP, an Azure Policy or deny assignment, a Google Cloud org policy
+  or VPC Service Controls perimeter, a permissions boundary, the cluster's RBAC) and who can change it.
+  When the message does not say, it says so; never guess a layer.
+- The right-click menu of a target, the Target menu and the buttons above the view come from
+  `item_actions`. An action is a line there.
+- Embedded it never sets visuals; Patina owns the look. `App::embedded`, `logic`, `ui`, `menus`,
+  `menu_action`, `take_links` and `show_search` are what Patina builds against: change them together
+  with Patina. src/menu.rs keeps the other apps' menu types field for field.
+- Comment only the why. Update README.md when a target kind, view, layer, option or script changes.

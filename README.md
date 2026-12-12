@@ -1,0 +1,101 @@
+# Lookout
+
+Your other computers and clusters next to your Mac, many at once, read only.
+
+- **Computers over ssh**, also behind a jump host or proxy: what the Patina suite's command lines say
+  there. Processes (`redline-cli`), disks (`rustdu-cli`) and what stands out (`scout-cli`), plus an
+  overview of the machine and which of those are installed. Handy for a Linux box where you run the
+  Claude CLI or another agent: you see what it runs and how busy the machine is.
+- **Kubernetes clusters over kubectl**: nodes, pods, deployments and events. Any context in your
+  kubeconfig, so EKS (`aws eks update-kubeconfig`), AKS (`az aks get-credentials`), GKE (`gcloud
+  container clusters get-credentials`) and every other cluster.
+- **Many at once**: every connected target has a session of its own, and **All connected** shows the
+  same view of all of them in one table, with the target's name first.
+- **Why was it refused?** A 403 can come from your own role or from a rule above it. Lookout reads the
+  error and names the layer: your IAM role, Azure RBAC or Kubernetes RBAC; an AWS service control
+  policy or resource control policy, an Azure Policy or deny assignment, a Google Cloud organization
+  policy or VPC Service Controls perimeter; a permissions boundary or session policy. It says who can
+  change it, and when the message does not tell, it says that too.
+
+Part of the [Patina](https://github.com/7ucardie/Patina) suite, and an app of its own.
+
+## What it runs
+
+| Target | View | Command |
+| --- | --- | --- |
+| Computer | Overview | `uname -snrm; uptime` and whether the three CLIs are installed |
+| Computer | Processes | `redline-cli --json --sort cpu -n 200` |
+| Computer | Disk | `rustdu-cli --json --volumes` |
+| Computer | Findings | `scout-cli --json` |
+| Cluster | Nodes, Pods, Deployments, Events | `kubectl --context <context> get <kind> [--all-namespaces] -o json` |
+
+Over ssh, each command runs as `ssh -o BatchMode=yes … [-J <jump host>] <host> -- <command>`, with
+one shared connection per target (`ControlMaster`, closed when you disconnect). `kubectl` is only ever
+run with `get` (and `top`): `exec`, `delete`, `scale` and every other verb are refused before they
+run. Only the view on screen is asked for, every 5 seconds; a target off screen is asked once when it
+connects, then idles.
+
+To install the CLIs on a Linux computer, for the user Lookout logs in as:
+
+```sh
+cargo install --git https://github.com/7ucardie/Redline --bin redline-cli
+cargo install --git https://github.com/7ucardie/RustDU --bin rustdu-cli
+cargo install --git https://github.com/7ucardie/Scout --bin scout-cli
+```
+
+## The list
+
+Kept in `~/Library/Application Support/Lookout/targets` on macOS (`~/.config/lookout/targets` on
+Linux), one line each, editable by hand:
+
+```text
+devbox = ssh devbox
+web-1 = ssh admin@web-1.example.com via bastion.example.com
+prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod
+```
+
+## Privacy
+
+Lookout only reads, through your own `ssh` and `kubectl`, so your config, keys, proxies and cloud
+logins apply and Lookout stores no secret. It never asks for a password. Nothing goes anywhere but
+these commands to the targets you added, and what they answer comes back to your Mac. Command lines
+of remote processes are never asked for.
+
+## Command line
+
+```sh
+lookout-cli                    # the list
+lookout-cli devbox processes   # a view as a table
+lookout-cli prod pods --json   # or as JSON
+```
+
+## Build
+
+```sh
+cargo run --release              # the window
+cargo run --release --bin lookout-cli
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+```
+
+## Not yet
+
+- ECS (`aws ecs list-services`, `describe-tasks`) and Azure VMs through `az ssh vm`.
+- Linux versions of Relay (connections) and Ignition (systemd units, cron), so a computer shows those
+  too.
+
+## Layout
+
+```text
+src/targets.rs   the list: parsing, checking, saving
+src/command.rs   ssh and kubectl command lines, quoting, the runner with a time limit
+src/views.rs     each view's command and the table it becomes
+src/denied.rs    which layer refused a request, per cloud
+src/session.rs   a session per connected target, on its own thread
+src/gui.rs       the window
+src/cli.rs       lookout-cli
+src/menu.rs      the suite's menu types
+```
+
+## Support
+
+Free and open source (MIT). [Sponsor on GitHub](https://github.com/sponsors/evandervecht) if it helps you.
