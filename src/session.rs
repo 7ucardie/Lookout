@@ -42,13 +42,19 @@ pub fn unix_now() -> i64 {
 /// Asks once. Plain, so it is tested with a fake runner.
 pub fn fetch(t: &Target, view: View, run: &dyn Run, now: i64) -> Result<Table, Problem> {
     let problem = |text: String| {
-        let missing = ["redline-cli", "rustdu-cli", "scout-cli"]
-            .into_iter()
-            .find(|c| {
-                text.contains(&format!("{c}: command not found"))
-                    || text.contains(&format!("{c}: not found"))
-            })
-            .map(String::from);
+        let missing = [
+            "redline-cli",
+            "rustdu-cli",
+            "scout-cli",
+            "relay-cli",
+            "ignition-cli",
+        ]
+        .into_iter()
+        .find(|c| {
+            text.contains(&format!("{c}: command not found"))
+                || text.contains(&format!("{c}: not found"))
+        })
+        .map(String::from);
         let missing_here = tools::missing_from_error(&text);
         Problem {
             denied: if missing.is_some() || missing_here.is_some() {

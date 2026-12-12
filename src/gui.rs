@@ -1184,7 +1184,7 @@ impl App {
                     AddKind::Cloud(Cloud::Azure) => "Uses your own az and its login (az login, and az extension add -n containerapp). Lookout only runs az containerapp list.",
                     AddKind::Cloud(Cloud::Google) => "Uses your own gcloud and its login (gcloud auth login). Lookout only runs gcloud run services list.",
                     AddKind::Cloud(Cloud::Stackit) => "Uses your own stackit CLI and its login (stackit auth login). Lookout only runs stackit server list. For SKE clusters, add their kubeconfig as a kubectl cluster.",
-                    AddKind::Ssh => "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs redline-cli, rustdu-cli and scout-cli if they are installed.",
+                    AddKind::Ssh => "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs the suite's command lines (redline-cli, rustdu-cli, relay-cli, ignition-cli, scout-cli) if they are installed.",
                 })
                 .small()
                 .weak(),
@@ -1316,6 +1316,8 @@ fn problem(ui: &mut egui::Ui, p: &Problem) {
         let app = match cli.as_str() {
             "redline-cli" => "Redline",
             "rustdu-cli" => "RustDU",
+            "relay-cli" => "Relay",
+            "ignition-cli" => "Ignition",
             _ => "Scout",
         };
         ui.label("Install it there once, for the user Lookout logs in as:");
