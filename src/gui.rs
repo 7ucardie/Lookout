@@ -7,6 +7,7 @@ use crate::menu::{Menu, MenuItem};
 use crate::session::{Msg, Problem, Session};
 use crate::targets::{self, Cloud, Kind, Target};
 use crate::views::{self, Table, View};
+use crate::{alerts, trends};
 use eframe::egui;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -154,6 +155,11 @@ pub struct App {
     missing_rx: Option<Receiver<Vec<&'static str>>>,
     /// The pod picked in the Pods view, and its logs and events, asked on a thread.
     pod: Option<Pod>,
+    /// What deserves a nudge, per target and view, and whether new ones become notifications.
+    alerts: HashMap<(String, View), Vec<String>>,
+    notify: bool,
+    /// Disk samples for the trend, read once and appended to every ten minutes.
+    history: Vec<(String, String, trends::Sample)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: egui::Context,
@@ -190,6 +196,12 @@ impl App {
             missing_here: None,
             missing_rx: None,
             pod: None,
+            alerts: HashMap::new(),
+            notify: true,
+            history: trends::file()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .map(|t| trends::parse(&t))
+                .unwrap_or_default(),
             tx,
             rx,
             wake: ctx.clone(),
@@ -283,6 +295,9 @@ impl App {
         }) = self.rx.try_recv()
         {
             if self.sessions.contains_key(&target) {
+                if let Ok(t) = &result {
+                    self.noticed(&target, view, t);
+                }
                 self.data.insert(
                     (target, view),
                     Entry {
@@ -314,6 +329,109 @@ impl App {
             }
             self.clusters_rx = None;
         }
+    }
+
+    /// New alerts become a notification (on a thread); disk use becomes a trend sample.
+    fn noticed(&mut self, target: &str, view: View, t: &Table) {
+        let now = alerts::find(view, t);
+        let key = (target.to_string(), view);
+        let before = self.alerts.get(&key).cloned().unwrap_or_default();
+        let fresh: Vec<String> = alerts::new_since(&before, &now)
+            .into_iter()
+            .cloned()
+            .collect();
+        if self.notify && !fresh.is_empty() {
+            let run = self.run.clone();
+            let text = fresh.join("; ");
+            let title = format!("Lookout: {target}");
+            std::thread::spawn(move || {
+                let _ = run.run(&alerts::notify_argv(&title, &text));
+            });
+        }
+        self.alerts.insert(key, now);
+        if view == View::Disk {
+            self.sample_disks(target, t);
+        }
+    }
+
+    fn sample_disks(&mut self, target: &str, t: &Table) {
+        let col = |n: &str| t.columns.iter().position(|c| c == n);
+        let (Some(m), Some(u), Some(s)) = (col("Mount"), col("Used"), col("Size")) else {
+            return;
+        };
+        let at = crate::session::unix_now();
+        let mut lines = String::new();
+        for r in &t.rows {
+            let (Some(used), Some(total)) = (views::number(&r[u]), views::number(&r[s])) else {
+                continue;
+            };
+            let last = self
+                .history
+                .iter()
+                .rev()
+                .find(|(tg, mt, _)| tg == target && *mt == r[m])
+                .map(|(_, _, s)| s.at);
+            if last.is_some_and(|l| at - l < 600) {
+                continue;
+            }
+            let sample = trends::Sample { at, used, total };
+            lines.push_str(&trends::line(target, &r[m], sample));
+            self.history
+                .push((target.to_string(), r[m].clone(), sample));
+        }
+        if !lines.is_empty()
+            && let Some(file) = trends::file()
+        {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                if let Some(d) = file.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file)
+                {
+                    let _ = f.write_all(lines.as_bytes());
+                }
+            });
+        }
+    }
+
+    /// The disk table with when each disk will be full, from its samples.
+    fn with_trend(&self, target: &str, t: &Table) -> Table {
+        let Some(m) = t.columns.iter().position(|c| c == "Mount") else {
+            return t.clone();
+        };
+        let now = crate::session::unix_now();
+        let mut out = t.clone();
+        out.columns.push("Full".into());
+        for r in &mut out.rows {
+            let samples: Vec<trends::Sample> = self
+                .history
+                .iter()
+                .filter(|(tg, mt, _)| tg == target && *mt == r[m])
+                .map(|(_, _, s)| *s)
+                .collect();
+            r.push(trends::days_to_full(&samples, now).map_or(String::new(), trends::words));
+        }
+        // "Full" is now taken by the percentage; the new column says when.
+        if let Some(last) = out.columns.last_mut() {
+            *last = "Full when".into();
+        }
+        out
+    }
+
+    /// Every alert now, with its target.
+    pub fn all_alerts(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .alerts
+            .iter()
+            .filter(|((t, _), _)| self.sessions.contains_key(t))
+            .flat_map(|((t, _), a)| a.iter().map(move |a| format!("{t}: {a}")))
+            .collect();
+        v.sort();
+        v
     }
 
     /// The views that should be on screen: what each session keeps fresh.
@@ -389,11 +507,13 @@ impl App {
             }
             None => target.push(item("target.none", "Select a Target").enabled(false)),
         }
-        let view = self
+        let mut view: Vec<MenuItem> = self
             .offered()
             .into_iter()
             .map(|v| item(&format!("view.{}", v.key()), v.name()).checked(v == self.view))
             .collect();
+        view.push(MenuItem::Separator);
+        view.push(item("view.notify", "Notify About New Alerts").checked(self.notify));
         vec![
             Menu {
                 title: "File".into(),
@@ -422,6 +542,8 @@ impl App {
             for s in self.sessions.values() {
                 s.refresh();
             }
+        } else if id == "view.notify" {
+            self.notify = !self.notify;
         } else if let Some(v) = id.strip_prefix("view.").and_then(View::from_key) {
             self.view = v;
             self.sort = None;
@@ -601,6 +723,14 @@ impl App {
                 } else {
                     ui.weak(format!("{} connected", self.sessions.len()));
                 }
+                let all = self.all_alerts();
+                if !all.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("· {} alert(s)", all.len()))
+                            .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(all.join("\n"));
+                }
                 ui.weak("· only reads: no exec, no changes");
                 if let Some(n) = &self.note {
                     ui.label(egui::RichText::new(n).color(ui.visuals().warn_fg_color));
@@ -637,7 +767,11 @@ impl App {
                     }
                     Some(Err(p)) => problem(ui, p),
                     Some(Ok(t)) => {
-                        let t = t.clone();
+                        let t = if self.view == View::Disk {
+                            self.with_trend(&name, t)
+                        } else {
+                            t.clone()
+                        };
                         let picked = self.table(ui, &t, self.view == View::Pods);
                         if let Some(row) = picked {
                             self.pick_pod(&name, &row);

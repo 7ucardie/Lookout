@@ -5,6 +5,7 @@
 //! a cloud refuses, `denied` says which layer refused. `App` is its window, on its own (`run`) or as a
 //! section of Patina (`App::embedded`).
 
+pub mod alerts;
 pub mod cli;
 pub mod command;
 pub mod denied;
@@ -14,6 +15,7 @@ pub mod menu;
 pub mod session;
 pub mod targets;
 pub mod tools;
+pub mod trends;
 pub mod views;
 
 pub use gui::{Action, App, Link, Selection, item_actions, run};

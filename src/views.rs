@@ -855,21 +855,24 @@ pub fn filter<'a>(t: &'a Table, query: &str) -> Vec<&'a Vec<String>> {
         .collect()
 }
 
+/// A cell as a number, with the units `bytes` writes ("1.5 GB" is 1.5e9), or a plain one ("12 %").
+pub fn number(s: &str) -> Option<f64> {
+    let mut it = s.split_whitespace();
+    let n: f64 = it.next()?.parse().ok()?;
+    let unit = match it.next() {
+        Some("KB") => 1e3,
+        Some("MB") => 1e6,
+        Some("GB") => 1e9,
+        Some("TB") => 1e12,
+        Some("PB") => 1e15,
+        _ => 1.0,
+    };
+    Some(n * unit)
+}
+
 /// Sorts rows by a column: numbers as numbers (with units such as "1.5 GB" or "12 %").
 pub fn sort_rows(rows: &mut [&Vec<String>], col: usize, numeric: bool, descending: bool) {
-    let key = |s: &str| -> f64 {
-        let mut it = s.split_whitespace();
-        let n: f64 = it.next().and_then(|n| n.parse().ok()).unwrap_or(f64::MIN);
-        let unit = match it.next() {
-            Some("KB") => 1e3,
-            Some("MB") => 1e6,
-            Some("GB") => 1e9,
-            Some("TB") => 1e12,
-            Some("PB") => 1e15,
-            _ => 1.0,
-        };
-        n * unit
-    };
+    let key = |s: &str| number(s).unwrap_or(f64::MIN);
     rows.sort_by(|a, b| {
         let (x, y) = (a.get(col).map_or("", |s| s), b.get(col).map_or("", |s| s));
         let o = if numeric {

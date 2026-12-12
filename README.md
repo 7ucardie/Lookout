@@ -17,6 +17,12 @@ Your other computers and clusters next to your Mac, many at once, read only.
 - **Container Apps, Cloud Run and STACKIT** through their own CLIs: `az containerapp list`, `gcloud run
   services list` and `stackit server list`, with your subscription or project and resource group or
   region, or the CLI's defaults. Azure VMs: run `az ssh config` once and add them as ssh computers.
+- **Alerts and trends**: a pod in a crash loop or failing to pull its image, a node not ready, a
+  deployment or ECS service short of copies, a container app not running, a Cloud Run service not
+  ready, a disk 90 % full, a finding that stands out. New ones become a notification of the system
+  (View › Notify About New Alerts turns that off); the status bar lists them all. Each disk's use is
+  sampled every ten minutes into `disk-history` next to the list, and the Disk view says when it
+  will be full at the rate of the last two weeks.
 - **Many at once**: every connected target has a session of its own, and **All connected** shows the
   same view of all of them in one table, with the target's name first.
 - **Why was it refused?** A 403 can come from your own role or from a rule above it. Lookout reads the
