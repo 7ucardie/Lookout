@@ -17,7 +17,7 @@ cargo test --locked
 They run on macOS and Linux alike: Lookout runs `ssh` and `kubectl` and reads what they print, and
 the tests use a fake `command::Run` and fixtures. Keep parsing in plain functions with a fixture test:
 `targets::parse`, `render`, `check`, `command::quote`, `ssh_argv`, `kubectl_argv`, `parse_contexts`,
-`search_path`, `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
+`search_path`, `aws_argv`, `parse_clusters`, `ecs::fetch` (with a fake per operation), `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
 `sort_rows`, `denied::explain` (a fixture per cloud and layer), `session::fetch`, `cli::parse`,
 `answer`, and for the window `item_actions`, `wanted`, `menus`. Fixtures use documentation addresses
 (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::), example.com and account 111122223333, never real
@@ -25,13 +25,15 @@ ones.
 
 ## Rules
 
-- Lookout only reads. The command lines are fixed in `views::argv`: the suite's CLIs over ssh (never
-  `--args`) and `kubectl get`. `command::kubectl_argv` refuses every verb but `get` and `top`, so
-  `exec`, `delete`, `scale` and `apply` can never run, whoever asks.
-- It reaches a target only through the user's own tools (`ssh`, `kubectl` and the cloud CLIs kubectl
-  calls for a token), so their config, keys, proxies and logins apply. Lookout stores no secret and
+- Lookout only reads. The command lines are fixed in `views::argv` and `ecs::fetch`: the suite's CLIs
+  over ssh (never `--args`), `kubectl get` and `aws ecs list-*`/`describe-*`. `command::kubectl_argv`
+  refuses every verb but `get` and `top`, and `command::aws_argv` every operation but `list-*` and
+  `describe-*`, so `exec`, `delete`, `scale`, `apply`, `execute-command` and `update-service` can never
+  run, whoever asks.
+- It reaches a target only through the user's own tools (`ssh`, `kubectl`, `aws` and the cloud CLIs
+  kubectl calls for a token), so their config, keys, proxies and logins apply. Lookout stores no secret and
   never asks for a password: ssh runs with `BatchMode=yes`.
-- A host, jump host or context never starts with `-` and has no control character (`targets::check`),
+- A host, jump host, context, cluster, profile or region never starts with `-` and has no control character (`targets::check`),
   so it cannot pass for an option; words for the remote shell go through `command::quote`.
 - Nothing leaves the Mac but these commands to the targets the user added. No lookup online of its own.
 - The window never waits: each connected target has a `session::Session` on its own thread, asking

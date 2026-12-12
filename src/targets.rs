@@ -5,6 +5,7 @@
 //! devbox = ssh devbox
 //! web-1 = ssh admin@web-1.internal via bastion
 //! prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod
+//! shop = ecs shop profile prod region eu-west-1
 //! ```
 
 use std::path::PathBuf;
@@ -16,6 +17,12 @@ pub enum Kind {
     Ssh { host: String, via: Option<String> },
     /// A context of the user's kubeconfig: EKS, AKS, GKE or any other cluster.
     Kube { context: String },
+    /// An ECS cluster, asked with the user's own `aws` CLI and its profile and region.
+    Ecs {
+        cluster: String,
+        profile: Option<String>,
+        region: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,8 +41,29 @@ impl Target {
                 via: Some(via),
             } => format!("ssh {host} via {via}"),
             Kind::Kube { context } => format!("kubectl {context}"),
+            Kind::Ecs { .. } => format!("aws ecs {}", ecs_words(&self.kind)),
         }
     }
+}
+
+/// `<cluster> [profile <p>] [region <r>]`, as the file and the list write it.
+fn ecs_words(kind: &Kind) -> String {
+    let Kind::Ecs {
+        cluster,
+        profile,
+        region,
+    } = kind
+    else {
+        return String::new();
+    };
+    let mut s = cluster.clone();
+    if let Some(p) = profile {
+        s.push_str(&format!(" profile {p}"));
+    }
+    if let Some(r) = region {
+        s.push_str(&format!(" region {r}"));
+    }
+    s
 }
 
 /// A host, jump host or context goes on a command line: one that starts with `-` would be read as
@@ -72,6 +100,24 @@ pub fn check(t: &Target) -> Result<(), String> {
             }
         }
         Kind::Kube { context } => check_word("the context", context)?,
+        Kind::Ecs {
+            cluster,
+            profile,
+            region,
+        } => {
+            for (what, w) in [
+                ("the cluster", Some(cluster)),
+                ("the profile", profile.as_ref()),
+                ("the region", region.as_ref()),
+            ] {
+                if let Some(w) = w {
+                    check_word(what, w)?;
+                    if w.contains(char::is_whitespace) {
+                        return Err(format!("{what} cannot contain a space"));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -118,6 +164,27 @@ fn parse_line(line: &str) -> Option<Target> {
         "kube" => Kind::Kube {
             context: value.to_string(),
         },
+        "ecs" => {
+            let words: Vec<&str> = value.split_whitespace().collect();
+            let (cluster, mut rest) = words.split_first()?;
+            let (mut profile, mut region) = (None, None);
+            while let [key, v, more @ ..] = rest {
+                match *key {
+                    "profile" if profile.is_none() => profile = Some(v.to_string()),
+                    "region" if region.is_none() => region = Some(v.to_string()),
+                    _ => return None,
+                }
+                rest = more;
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            Kind::Ecs {
+                cluster: cluster.to_string(),
+                profile,
+                region,
+            }
+        }
         _ => return None,
     };
     Some(Target { name, kind })
@@ -125,7 +192,7 @@ fn parse_line(line: &str) -> Option<Target> {
 
 pub fn render(targets: &[Target]) -> String {
     let mut s = String::from(
-        "# Lookout's computers and clusters: name = ssh <host> [via <jump host>], or name = kube <context>\n",
+        "# Lookout's computers and clusters: name = ssh <host> [via <jump host>], name = kube <context>,\n# or name = ecs <cluster> [profile <profile>] [region <region>]\n",
     );
     for t in targets {
         let what = match &t.kind {
@@ -135,6 +202,7 @@ pub fn render(targets: &[Target]) -> String {
                 via: Some(via),
             } => format!("ssh {host} via {via}"),
             Kind::Kube { context } => format!("kube {context}"),
+            Kind::Ecs { .. } => format!("ecs {}", ecs_words(&t.kind)),
         };
         s.push_str(&format!("{} = {what}\n", t.name));
     }
@@ -196,7 +264,9 @@ mod tests {
                     devbox = ssh devbox\n\
                     web-1 = ssh admin@198.51.100.7 via bastion.example.com\n\
                     prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod\n\
-                    aks = kube my aks context\n";
+                    aks = kube my aks context\n\
+                    shop = ecs shop profile prod region eu-west-1\n\
+                    jobs = ecs jobs\n";
         let (t, bad) = parse(text);
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(t[0], ssh("devbox", "devbox", None));
@@ -210,7 +280,20 @@ mod tests {
                 context: "my aks context".into()
             }
         );
+        assert_eq!(
+            t[4].kind,
+            Kind::Ecs {
+                cluster: "shop".into(),
+                profile: Some("prod".into()),
+                region: Some("eu-west-1".into())
+            }
+        );
+        assert_eq!(t[4].address(), "aws ecs shop profile prod region eu-west-1");
+        assert_eq!(t[5].address(), "aws ecs jobs");
         assert_eq!(parse(&render(&t)).0, t);
+        let (_, bad) =
+            parse("a = ecs\nb = ecs x profile\nc = ecs x color red\nd = ecs x profile -p\n");
+        assert_eq!(bad.len(), 4);
         assert_eq!(
             t[1].address(),
             "ssh admin@198.51.100.7 via bastion.example.com"

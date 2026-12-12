@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod command;
 pub mod denied;
+pub mod ecs;
 mod gui;
 pub mod menu;
 pub mod session;

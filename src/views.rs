@@ -16,6 +16,8 @@ pub enum View {
     Pods,
     Deployments,
     Events,
+    Services,
+    Tasks,
 }
 
 impl View {
@@ -29,6 +31,8 @@ impl View {
             View::Pods => "Pods",
             View::Deployments => "Deployments",
             View::Events => "Events",
+            View::Services => "Services",
+            View::Tasks => "Tasks",
         }
     }
 
@@ -42,6 +46,8 @@ impl View {
             View::Pods => "pods",
             View::Deployments => "deployments",
             View::Events => "events",
+            View::Services => "services",
+            View::Tasks => "tasks",
         }
     }
 
@@ -50,7 +56,7 @@ impl View {
     }
 }
 
-pub const ALL: [View; 8] = [
+pub const ALL: [View; 10] = [
     View::Overview,
     View::Processes,
     View::Disk,
@@ -59,12 +65,15 @@ pub const ALL: [View; 8] = [
     View::Pods,
     View::Deployments,
     View::Events,
+    View::Services,
+    View::Tasks,
 ];
 
 pub fn views_for(kind: &Kind) -> &'static [View] {
     match kind {
         Kind::Ssh { .. } => &[View::Overview, View::Processes, View::Disk, View::Findings],
         Kind::Kube { .. } => &[View::Nodes, View::Pods, View::Deployments, View::Events],
+        Kind::Ecs { .. } => &[View::Services, View::Tasks],
     }
 }
 
@@ -107,6 +116,7 @@ pub fn argv(t: &Target, view: View, control: &Path) -> Result<Vec<String>, Strin
             args.extend(["-o", "json"]);
             kubectl_argv(context, &args)
         }
+        Kind::Ecs { .. } => Err("an ECS view is asked in steps: see ecs::fetch".into()),
     }
 }
 
@@ -147,6 +157,8 @@ pub fn parse(view: View, out: &str, now: i64) -> Result<Table, String> {
         View::Pods => pods(&v, now),
         View::Deployments => deployments(&v, now),
         View::Events => events(&v, now),
+        View::Services => services(&v, now),
+        View::Tasks => tasks(&v, now),
     })
 }
 
@@ -309,12 +321,27 @@ fn findings(v: &Value) -> Table {
     t
 }
 
-/// Seconds since the Unix epoch for an RFC 3339 time as Kubernetes writes it (UTC, `Z`).
+/// Seconds since the Unix epoch for an RFC 3339 time: `Z` as Kubernetes writes it, or with fractions
+/// and an offset as the aws CLI does (`2026-12-01T10:00:00.123000+01:00`).
 pub fn parse_time(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[10] != b'T' {
         return None;
     }
+    let tail = &text[19..];
+    let tail = tail
+        .strip_prefix('.')
+        .map_or(tail, |t| t.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let offset = match tail {
+        "Z" | "z" => 0,
+        t if t.len() == 6 && (t.starts_with('+') || t.starts_with('-')) && &t[3..4] == ":" => {
+            let h: i64 = t[1..3].parse().ok()?;
+            let m: i64 = t[4..6].parse().ok()?;
+            let o = h * 3600 + m * 60;
+            if t.starts_with('-') { -o } else { o }
+        }
+        _ => return None,
+    };
     let num = |r: std::ops::Range<usize>| text.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
@@ -326,7 +353,7 @@ pub fn parse_time(text: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 /// An age the way kubectl prints it: 45s, 12m, 5h, 3d.
@@ -540,6 +567,127 @@ fn events(v: &Value, now: i64) -> Table {
     t
 }
 
+fn services(v: &Value, now: i64) -> Table {
+    let mut t = Table::new(
+        &[
+            "Name",
+            "Status",
+            "Running",
+            "Desired",
+            "Pending",
+            "Rollout",
+            "Launch",
+            "Task definition",
+            "Age",
+        ],
+        &[2, 3, 4],
+    );
+    for s_ in v
+        .get("services")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let rollout = s_["deployments"]
+            .as_array()
+            .and_then(|d| d.iter().find(|d| d["status"] == "PRIMARY").or(d.first()))
+            .map(|d| s(d, "rolloutState"))
+            .unwrap_or_default();
+        let launch = if s_["launchType"].is_string() {
+            s(s_, "launchType")
+        } else {
+            s_["capacityProviderStrategy"]
+                .as_array()
+                .and_then(|c| c.first())
+                .map(|c| s(c, "capacityProvider"))
+                .unwrap_or_default()
+        };
+        t.rows.push(vec![
+            s(s_, "serviceName"),
+            s(s_, "status"),
+            s(s_, "runningCount"),
+            s(s_, "desiredCount"),
+            s(s_, "pendingCount"),
+            rollout,
+            launch,
+            s(s_, "taskDefinition")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string(),
+            s_["createdAt"]
+                .as_str()
+                .and_then(parse_time)
+                .map(|c| age(now - c))
+                .unwrap_or_default(),
+        ]);
+    }
+    let failures = v["failures"].as_array().map_or(0, Vec::len);
+    if failures > 0 {
+        t.note = Some(format!("{failures} could not be described"));
+    }
+    t
+}
+
+fn tasks(v: &Value, now: i64) -> Table {
+    let mut t = Table::new(
+        &[
+            "Task",
+            "Group",
+            "Status",
+            "Desired",
+            "Health",
+            "Containers",
+            "CPU",
+            "Memory",
+            "Zone",
+            "Started",
+        ],
+        &[6, 7],
+    );
+    for k in v
+        .get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let containers: Vec<String> = k["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| match c["exitCode"].as_i64() {
+                Some(code) => format!(
+                    "{} {} (exit {code})",
+                    s(c, "name"),
+                    s(c, "lastStatus").to_lowercase()
+                ),
+                None => format!("{} {}", s(c, "name"), s(c, "lastStatus").to_lowercase()),
+            })
+            .collect();
+        let mut status = s(k, "lastStatus");
+        if let Some(why) = k["stoppedReason"].as_str() {
+            status = format!("{status}: {why}");
+        }
+        t.rows.push(vec![
+            s(k, "taskArn").rsplit('/').next().unwrap_or("").to_string(),
+            s(k, "group"),
+            status,
+            s(k, "desiredStatus"),
+            s(k, "healthStatus"),
+            containers.join(", "),
+            s(k, "cpu"),
+            s(k, "memory"),
+            s(k, "availabilityZone"),
+            k["startedAt"]
+                .as_str()
+                .and_then(parse_time)
+                .map(|c| age(now - c))
+                .unwrap_or_default(),
+        ]);
+    }
+    t
+}
+
 /// The All view: the same view of several targets in one table, with the target's name first.
 pub fn merge(parts: &[(&str, &Table)]) -> Table {
     let Some((_, first)) = parts.first() else {
@@ -720,6 +868,9 @@ mod tests {
         assert_eq!(parse_time("2025-12-12T12:00:00Z"), Some(NOW));
         assert_eq!(parse_time("2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(parse_time("yesterday"), None);
+        assert_eq!(parse_time("2025-12-12T13:00:00.123456+01:00"), Some(NOW));
+        assert_eq!(parse_time("2025-12-12T07:00:00-05:00"), Some(NOW));
+        assert_eq!(parse_time("2025-12-12T12:00:00+0100"), None);
         assert_eq!(age(45), "45s");
         assert_eq!(age(3599), "59m");
         assert_eq!(age(7200), "2h");
