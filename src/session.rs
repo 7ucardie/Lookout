@@ -5,6 +5,7 @@ use crate::command::{self, Run};
 use crate::denied::{self, Denied};
 use crate::ecs;
 use crate::targets::{Kind, Target};
+use crate::tools;
 use crate::views::{self, Table, View};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -19,6 +20,8 @@ pub struct Problem {
     pub denied: Option<Box<Denied>>,
     /// Set when a command line of the suite is missing on the computer.
     pub missing: Option<String>,
+    /// Set when a tool is missing on this Mac: kubectl, aws, or the plugin kubectl logs in with.
+    pub missing_here: Option<String>,
 }
 
 pub enum Msg {
@@ -46,16 +49,26 @@ pub fn fetch(t: &Target, view: View, run: &dyn Run, now: i64) -> Result<Table, P
                     || text.contains(&format!("{c}: not found"))
             })
             .map(String::from);
+        let missing_here = tools::missing_from_error(&text);
         Problem {
-            denied: if missing.is_some() {
+            denied: if missing.is_some() || missing_here.is_some() {
                 None
             } else {
                 denied::explain(&text).map(Box::new)
             },
             missing,
+            missing_here,
             text,
         }
     };
+    if let Some(p) = run.first_missing(tools::needed(&t.kind)) {
+        return Err(Problem {
+            text: format!("{p} is not installed on this Mac"),
+            denied: None,
+            missing: None,
+            missing_here: Some(p.to_string()),
+        });
+    }
     if let Kind::Ecs {
         cluster,
         profile,
@@ -210,8 +223,31 @@ mod tests {
         );
         let p = fetch(&ssh(), View::Disk, &missing, 0).unwrap_err();
         assert_eq!((p.missing.as_deref(), p.denied), (Some("rustdu-cli"), None));
+        let plugin = Fake(
+            Mutex::new(vec![]),
+            Err("getting credentials: exec: executable aws not found".into()),
+        );
+        let p = fetch(&kube(), View::Pods, &plugin, 0).unwrap_err();
+        assert_eq!((p.missing_here.as_deref(), p.denied), (Some("aws"), None));
         let ok = Fake(Mutex::new(vec![]), Ok(r#"{"items":[]}"#.into()));
         assert!(fetch(&kube(), View::Pods, &ok, 0).unwrap().rows.is_empty());
+    }
+
+    struct NoKubectl;
+    impl Run for NoKubectl {
+        fn run(&self, _: &[String]) -> Result<String, String> {
+            panic!("nothing runs when the tool is missing")
+        }
+        fn first_missing<'a>(&self, p: &[&'a str]) -> Option<&'a str> {
+            p.first().copied()
+        }
+    }
+
+    #[test]
+    fn a_missing_tool_is_said_before_anything_runs() {
+        let p = fetch(&kube(), View::Pods, &NoKubectl, 0).unwrap_err();
+        assert_eq!(p.missing_here.as_deref(), Some("kubectl"));
+        assert_eq!(p.text, "kubectl is not installed on this Mac");
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod gui;
 pub mod menu;
 pub mod session;
 pub mod targets;
+pub mod tools;
 pub mod views;
 
 pub use gui::{Action, App, Link, Selection, item_actions, run};
