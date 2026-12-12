@@ -10,6 +10,36 @@
 
 use std::path::PathBuf;
 
+/// A cloud whose own CLI lists what runs there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cloud {
+    /// Azure Container Apps, with `az`.
+    Azure,
+    /// Google Cloud Run, with `gcloud`.
+    Google,
+    /// STACKIT servers, with `stackit`.
+    Stackit,
+}
+
+impl Cloud {
+    pub fn word(self) -> &'static str {
+        match self {
+            Cloud::Azure => "azure",
+            Cloud::Google => "gcp",
+            Cloud::Stackit => "stackit",
+        }
+    }
+
+    /// What the two settings are called for this cloud, as the file and the sheet name them.
+    pub fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            Cloud::Azure => ("subscription", "group"),
+            Cloud::Google => ("project", "region"),
+            Cloud::Stackit => ("project", "region"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A machine reached with the user's own `ssh`, so ~/.ssh/config, keys and the agent apply.
@@ -22,6 +52,13 @@ pub enum Kind {
         cluster: String,
         profile: Option<String>,
         region: Option<String>,
+    },
+    /// Azure, Google Cloud or STACKIT through its own CLI: a subscription or project, and a
+    /// resource group or region; either may be left to the CLI's own default.
+    Cloud {
+        cloud: Cloud,
+        scope: Option<String>,
+        place: Option<String>,
     },
 }
 
@@ -42,8 +79,39 @@ impl Target {
             } => format!("ssh {host} via {via}"),
             Kind::Kube { context } => format!("kubectl {context}"),
             Kind::Ecs { .. } => format!("aws ecs {}", ecs_words(&self.kind)),
+            Kind::Cloud { cloud, .. } => {
+                let program = match cloud {
+                    Cloud::Azure => "az containerapp",
+                    Cloud::Google => "gcloud run",
+                    Cloud::Stackit => "stackit server",
+                };
+                format!("{program} {}", cloud_words(&self.kind))
+                    .trim_end()
+                    .to_string()
+            }
         }
     }
+}
+
+/// `[<key> <scope>] [<key> <place>]`, as the file and the list write it.
+fn cloud_words(kind: &Kind) -> String {
+    let Kind::Cloud {
+        cloud,
+        scope,
+        place,
+    } = kind
+    else {
+        return String::new();
+    };
+    let (a, b) = cloud.keys();
+    let mut parts = Vec::new();
+    if let Some(s) = scope {
+        parts.push(format!("{a} {s}"));
+    }
+    if let Some(p) = place {
+        parts.push(format!("{b} {p}"));
+    }
+    parts.join(" ")
 }
 
 /// `<cluster> [profile <p>] [region <r>]`, as the file and the list write it.
@@ -100,6 +168,21 @@ pub fn check(t: &Target) -> Result<(), String> {
             }
         }
         Kind::Kube { context } => check_word("the context", context)?,
+        Kind::Cloud {
+            cloud,
+            scope,
+            place,
+        } => {
+            if *cloud == Cloud::Stackit && scope.is_none() {
+                return Err("a STACKIT target needs its project id".into());
+            }
+            for w in [scope, place].into_iter().flatten() {
+                check_word("a setting", w)?;
+                if w.contains(char::is_whitespace) {
+                    return Err("a setting cannot contain a space".into());
+                }
+            }
+        }
         Kind::Ecs {
             cluster,
             profile,
@@ -144,7 +227,8 @@ fn parse_line(line: &str) -> Option<Target> {
     let (name, rest) = line.split_once('=')?;
     let name = name.trim().to_string();
     let rest = rest.trim();
-    let (kind, value) = rest.split_once(char::is_whitespace)?;
+    // A cloud with every setting left to its CLI is one word: `name = azure`.
+    let (kind, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let value = value.trim();
     let kind = match kind {
         "ssh" => {
@@ -161,7 +245,36 @@ fn parse_line(line: &str) -> Option<Target> {
                 _ => return None,
             }
         }
-        "kube" => Kind::Kube {
+        "azure" | "gcp" | "stackit" => {
+            let cloud = match kind {
+                "azure" => Cloud::Azure,
+                "gcp" => Cloud::Google,
+                _ => Cloud::Stackit,
+            };
+            let (a, b) = cloud.keys();
+            let words: Vec<&str> = value.split_whitespace().collect();
+            let (mut scope, mut place) = (None, None);
+            let mut rest = words.as_slice();
+            while let [key, v, more @ ..] = rest {
+                if *key == a && scope.is_none() {
+                    scope = Some(v.to_string());
+                } else if *key == b && place.is_none() {
+                    place = Some(v.to_string());
+                } else {
+                    return None;
+                }
+                rest = more;
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            Kind::Cloud {
+                cloud,
+                scope,
+                place,
+            }
+        }
+        "kube" if !value.is_empty() => Kind::Kube {
             context: value.to_string(),
         },
         "ecs" => {
@@ -203,6 +316,9 @@ pub fn render(targets: &[Target]) -> String {
             } => format!("ssh {host} via {via}"),
             Kind::Kube { context } => format!("kube {context}"),
             Kind::Ecs { .. } => format!("ecs {}", ecs_words(&t.kind)),
+            Kind::Cloud { cloud, .. } => format!("{} {}", cloud.word(), cloud_words(&t.kind))
+                .trim_end()
+                .to_string(),
         };
         s.push_str(&format!("{} = {what}\n", t.name));
     }
@@ -266,7 +382,11 @@ mod tests {
                     prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod\n\
                     aks = kube my aks context\n\
                     shop = ecs shop profile prod region eu-west-1\n\
-                    jobs = ecs jobs\n";
+                    jobs = ecs jobs\n\
+                    apps = azure subscription 00000000-0000-0000-0000-000000000001 group shop\n\
+                    run = gcp project example-project region europe-west4\n\
+                    edge = stackit project 00000000-0000-0000-0000-000000000002\n\
+                    mine = azure\n";
         let (t, bad) = parse(text);
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(t[0], ssh("devbox", "devbox", None));
@@ -290,10 +410,28 @@ mod tests {
         );
         assert_eq!(t[4].address(), "aws ecs shop profile prod region eu-west-1");
         assert_eq!(t[5].address(), "aws ecs jobs");
+        assert_eq!(
+            t[6].address(),
+            "az containerapp subscription 00000000-0000-0000-0000-000000000001 group shop"
+        );
+        assert_eq!(
+            t[7].address(),
+            "gcloud run project example-project region europe-west4"
+        );
+        assert_eq!(
+            t[9].kind,
+            Kind::Cloud {
+                cloud: Cloud::Azure,
+                scope: None,
+                place: None
+            }
+        );
+        assert_eq!(t[9].address(), "az containerapp");
         assert_eq!(parse(&render(&t)).0, t);
-        let (_, bad) =
-            parse("a = ecs\nb = ecs x profile\nc = ecs x color red\nd = ecs x profile -p\n");
-        assert_eq!(bad.len(), 4);
+        let (_, bad) = parse(
+            "a = ecs\nb = ecs x profile\nc = ecs x color red\nd = ecs x profile -p\ne = stackit\nf = gcp zone x\ng = kube\n",
+        );
+        assert_eq!(bad.len(), 7);
         assert_eq!(
             t[1].address(),
             "ssh admin@198.51.100.7 via bastion.example.com"

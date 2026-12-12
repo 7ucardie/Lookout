@@ -2,7 +2,7 @@
 //! kubectl's lists. Each view is a command line and a plain function from its output to a table.
 
 use crate::command::{self, kubectl_argv, ssh_argv};
-use crate::targets::{Kind, Target};
+use crate::targets::{Cloud, Kind, Target};
 use serde_json::Value;
 use std::path::Path;
 
@@ -18,6 +18,9 @@ pub enum View {
     Events,
     Services,
     Tasks,
+    ContainerApps,
+    CloudRun,
+    Servers,
 }
 
 impl View {
@@ -33,6 +36,9 @@ impl View {
             View::Events => "Events",
             View::Services => "Services",
             View::Tasks => "Tasks",
+            View::ContainerApps => "Container Apps",
+            View::CloudRun => "Cloud Run",
+            View::Servers => "Servers",
         }
     }
 
@@ -48,6 +54,9 @@ impl View {
             View::Events => "events",
             View::Services => "services",
             View::Tasks => "tasks",
+            View::ContainerApps => "containerapps",
+            View::CloudRun => "cloudrun",
+            View::Servers => "servers",
         }
     }
 
@@ -56,7 +65,7 @@ impl View {
     }
 }
 
-pub const ALL: [View; 10] = [
+pub const ALL: [View; 13] = [
     View::Overview,
     View::Processes,
     View::Disk,
@@ -67,6 +76,9 @@ pub const ALL: [View; 10] = [
     View::Events,
     View::Services,
     View::Tasks,
+    View::ContainerApps,
+    View::CloudRun,
+    View::Servers,
 ];
 
 pub fn views_for(kind: &Kind) -> &'static [View] {
@@ -74,6 +86,11 @@ pub fn views_for(kind: &Kind) -> &'static [View] {
         Kind::Ssh { .. } => &[View::Overview, View::Processes, View::Disk, View::Findings],
         Kind::Kube { .. } => &[View::Nodes, View::Pods, View::Deployments, View::Events],
         Kind::Ecs { .. } => &[View::Services, View::Tasks],
+        Kind::Cloud { cloud, .. } => match cloud {
+            Cloud::Azure => &[View::ContainerApps],
+            Cloud::Google => &[View::CloudRun],
+            Cloud::Stackit => &[View::Servers],
+        },
     }
 }
 
@@ -117,6 +134,16 @@ pub fn argv(t: &Target, view: View, control: &Path) -> Result<Vec<String>, Strin
             kubectl_argv(context, &args)
         }
         Kind::Ecs { .. } => Err("an ECS view is asked in steps: see ecs::fetch".into()),
+        Kind::Cloud {
+            cloud,
+            scope,
+            place,
+        } => {
+            if !views_for(&t.kind).contains(&view) {
+                return Err(format!("{} is not a view of this target", view.name()));
+            }
+            command::cloud_argv(*cloud, scope.as_deref(), place.as_deref())
+        }
     }
 }
 
@@ -146,6 +173,13 @@ pub fn parse(view: View, out: &str, now: i64) -> Result<Table, String> {
     if view == View::Overview {
         return Ok(overview(out));
     }
+    // The STACKIT CLI answers an empty list in words, not JSON.
+    if view == View::Servers && out.trim_start().starts_with("No ") {
+        return Ok(Table::new(
+            &["Name", "Status", "Power", "Machine type", "Zone", "ID"],
+            &[],
+        ));
+    }
     let v: Value = serde_json::from_str(out.trim())
         .map_err(|e| format!("the answer is not the JSON Lookout expects ({e})"))?;
     Ok(match view {
@@ -159,6 +193,9 @@ pub fn parse(view: View, out: &str, now: i64) -> Result<Table, String> {
         View::Events => events(&v, now),
         View::Services => services(&v, now),
         View::Tasks => tasks(&v, now),
+        View::ContainerApps => container_apps(&v),
+        View::CloudRun => cloud_run(&v, now),
+        View::Servers => servers(&v),
     })
 }
 
@@ -688,6 +725,99 @@ fn tasks(v: &Value, now: i64) -> Table {
     t
 }
 
+/// A list as the CLIs give it: an array, or an object holding one under `items`, `servers` or `value`.
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    let arr = v.as_array().or_else(|| {
+        ["items", "servers", "value"]
+            .iter()
+            .find_map(|k| v[*k].as_array())
+    });
+    arr.into_iter().flatten()
+}
+
+fn container_apps(v: &Value) -> Table {
+    let mut t = Table::new(
+        &[
+            "Name",
+            "Group",
+            "Location",
+            "Running",
+            "Provisioning",
+            "Revision",
+            "Replicas",
+            "Address",
+        ],
+        &[],
+    );
+    for a in list(v) {
+        let p = &a["properties"];
+        let scale = &p["template"]["scale"];
+        let replicas = match (scale["minReplicas"].as_u64(), scale["maxReplicas"].as_u64()) {
+            (Some(lo), Some(hi)) => format!("{lo}–{hi}"),
+            (None, Some(hi)) => format!("0–{hi}"),
+            _ => String::new(),
+        };
+        t.rows.push(vec![
+            s(a, "name"),
+            s(a, "resourceGroup"),
+            s(a, "location"),
+            s(p, "runningStatus"),
+            s(p, "provisioningState"),
+            s(p, "latestRevisionName"),
+            replicas,
+            s(&p["configuration"]["ingress"], "fqdn"),
+        ]);
+    }
+    t
+}
+
+fn cloud_run(v: &Value, now: i64) -> Table {
+    let mut t = Table::new(
+        &["Name", "Region", "Ready", "Revision", "Address", "Age"],
+        &[],
+    );
+    for r in list(v) {
+        let ready = path(r, &["status", "conditions"])
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["type"] == "Ready")
+            .map(|c| match c["status"].as_str() {
+                Some("True") => "Ready".to_string(),
+                Some("False") => format!("Not ready: {}", s(c, "reason")),
+                _ => "Unknown".to_string(),
+            })
+            .unwrap_or_default();
+        t.rows.push(vec![
+            s(&r["metadata"], "name"),
+            s(&r["metadata"]["labels"], "cloud.googleapis.com/location"),
+            ready,
+            s(&r["status"], "latestReadyRevisionName"),
+            s(&r["status"], "url"),
+            age_of(r, now),
+        ]);
+    }
+    t
+}
+
+fn servers(v: &Value) -> Table {
+    let mut t = Table::new(
+        &["Name", "Status", "Power", "Machine type", "Zone", "ID"],
+        &[],
+    );
+    for sv in list(v) {
+        t.rows.push(vec![
+            s(sv, "name"),
+            s(sv, "status"),
+            s(sv, "powerStatus"),
+            s(sv, "machineType"),
+            s(sv, "availabilityZone"),
+            s(sv, "id"),
+        ]);
+    }
+    t
+}
+
 /// The All view: the same view of several targets in one table, with the target's name first.
 pub fn merge(parts: &[(&str, &Table)]) -> Table {
     let Some((_, first)) = parts.first() else {
@@ -931,6 +1061,47 @@ mod tests {
                 "pod/api-1",
                 "Back-off restarting failed container"
             ]
+        );
+    }
+
+    #[test]
+    fn cloud_lists_become_tables() {
+        let apps = r#"[{"name":"api","resourceGroup":"shop","location":"West Europe","properties":{"runningStatus":"Running","provisioningState":"Succeeded","latestRevisionName":"api--0000007","configuration":{"ingress":{"fqdn":"api.example.com"}},"template":{"scale":{"minReplicas":1,"maxReplicas":5}}}}]"#;
+        assert_eq!(
+            parse(View::ContainerApps, apps, NOW).unwrap().rows[0],
+            vec![
+                "api",
+                "shop",
+                "West Europe",
+                "Running",
+                "Succeeded",
+                "api--0000007",
+                "1–5",
+                "api.example.com"
+            ]
+        );
+        let run = r#"[{"metadata":{"name":"web","creationTimestamp":"2025-12-11T12:00:00.000000Z","labels":{"cloud.googleapis.com/location":"europe-west4"}},"status":{"url":"https://web.example.com","latestReadyRevisionName":"web-00012","conditions":[{"type":"Ready","status":"False","reason":"RevisionFailed"}]}}]"#;
+        assert_eq!(
+            parse(View::CloudRun, run, NOW).unwrap().rows[0],
+            vec![
+                "web",
+                "europe-west4",
+                "Not ready: RevisionFailed",
+                "web-00012",
+                "https://web.example.com",
+                "1d"
+            ]
+        );
+        let st = r#"{"items":[{"name":"edge-1","status":"ACTIVE","powerStatus":"RUNNING","machineType":"c1.2","availabilityZone":"eu01-1","id":"00000000-0000-0000-0000-000000000003"}]}"#;
+        assert_eq!(
+            parse(View::Servers, st, NOW).unwrap().rows[0][..3],
+            ["edge-1", "ACTIVE", "RUNNING"]
+        );
+        assert!(
+            parse(View::Servers, "No servers found for project \"p\"\n", NOW)
+                .unwrap()
+                .rows
+                .is_empty()
         );
     }
 

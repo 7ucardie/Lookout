@@ -11,6 +11,11 @@ pub fn needed(kind: &Kind) -> &'static [&'static str] {
         Kind::Ssh { .. } => &["ssh"],
         Kind::Kube { .. } => &["kubectl"],
         Kind::Ecs { .. } => &["aws"],
+        Kind::Cloud { cloud, .. } => match cloud {
+            crate::targets::Cloud::Azure => &["az"],
+            crate::targets::Cloud::Google => &["gcloud"],
+            crate::targets::Cloud::Stackit => &["stackit"],
+        },
     }
 }
 

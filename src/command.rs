@@ -2,7 +2,7 @@
 //! that runs them. Everything goes through the user's own tools (`ssh`, `kubectl`), so their
 //! config, keys, proxies and cloud logins apply, and Lookout keeps no secret of its own.
 
-use crate::targets::{Kind, Target};
+use crate::targets::{Cloud, Kind, Target};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -96,7 +96,7 @@ pub fn ssh_close_argv(host: &str, via: Option<&str>, control: &Path) -> Vec<Stri
 
 /// The kubectl verbs Lookout uses. Anything else, `exec` and `delete` above all, is refused before
 /// it runs, whatever asks for it.
-pub const KUBE_VERBS: [&str; 2] = ["get", "top"];
+pub const KUBE_VERBS: [&str; 3] = ["get", "top", "logs"];
 
 pub fn kubectl_argv(context: &str, args: &[&str]) -> Result<Vec<String>, String> {
     match args.first() {
@@ -145,6 +145,63 @@ pub fn aws_argv(
     Ok(v)
 }
 
+/// A cloud CLI's command for reading only: the last command word must be `list`, `show` or
+/// `describe`, so a create, delete, update or restart can never be built here.
+pub fn read_argv(program: &str, command: &[&str], flags: &[String]) -> Result<Vec<String>, String> {
+    match command.last() {
+        Some(verb) if ["list", "show", "describe"].contains(verb) => {}
+        _ => {
+            return Err(format!(
+                "{program} {} is not something Lookout runs",
+                command.join(" ")
+            ));
+        }
+    }
+    let mut v = vec![program.to_string()];
+    v.extend(command.iter().map(|w| w.to_string()));
+    v.extend(flags.iter().cloned());
+    Ok(v)
+}
+
+/// What a cloud target lists, with its own CLI and its own flags for the scope and place.
+pub fn cloud_argv(
+    cloud: Cloud,
+    scope: Option<&str>,
+    place: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    let mut flag = |name: &str, v: Option<&str>| {
+        if let Some(v) = v {
+            flags.push(name.to_string());
+            flags.push(v.to_string());
+        }
+    };
+    match cloud {
+        Cloud::Azure => {
+            flag("--subscription", scope);
+            flag("--resource-group", place);
+            flags.extend([
+                "--output".into(),
+                "json".into(),
+                "--only-show-errors".into(),
+            ]);
+            read_argv("az", &["containerapp", "list"], &flags)
+        }
+        Cloud::Google => {
+            flag("--project", scope);
+            flag("--region", place);
+            flags.extend(["--format=json".into(), "--quiet".into()]);
+            read_argv("gcloud", &["run", "services", "list"], &flags)
+        }
+        Cloud::Stackit => {
+            flag("--project-id", scope);
+            flag("--region", place);
+            flags.extend(["--output-format".into(), "json".into()]);
+            read_argv("stackit", &["server", "list"], &flags)
+        }
+    }
+}
+
 /// The names of a cluster ARN list, for the Add sheet: `…:cluster/shop` is `shop`.
 pub fn parse_clusters(text: &str) -> Result<Vec<String>, String> {
     let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| e.to_string())?;
@@ -155,6 +212,45 @@ pub fn parse_clusters(text: &str) -> Result<Vec<String>, String> {
         .filter_map(|a| a.as_str())
         .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
         .collect())
+}
+
+/// The last lines of a pod's logs, all containers, with times. Not `describe`: it prints the
+/// environment variables written in the pod's spec, which often hold secrets.
+pub fn pod_logs_argv(context: &str, namespace: &str, pod: &str) -> Result<Vec<String>, String> {
+    crate::targets::check_word("the namespace", namespace)?;
+    crate::targets::check_word("the pod", pod)?;
+    kubectl_argv(
+        context,
+        &[
+            "logs",
+            "--namespace",
+            namespace,
+            pod,
+            "--all-containers",
+            "--tail=200",
+            "--timestamps",
+            "--prefix",
+        ],
+    )
+}
+
+/// The events of one pod, newest last as kubectl sorts them.
+pub fn pod_events_argv(context: &str, namespace: &str, pod: &str) -> Result<Vec<String>, String> {
+    crate::targets::check_word("the namespace", namespace)?;
+    crate::targets::check_word("the pod", pod)?;
+    let selector = format!("--field-selector=involvedObject.name={pod}");
+    kubectl_argv(
+        context,
+        &[
+            "get",
+            "events",
+            "--namespace",
+            namespace,
+            &selector,
+            "-o",
+            "json",
+        ],
+    )
 }
 
 /// The contexts in the user's kubeconfig, for the Add sheet.
@@ -176,7 +272,7 @@ pub fn parse_contexts(text: &str) -> Vec<String> {
 pub fn close_argv(t: &Target) -> Option<Vec<String>> {
     match &t.kind {
         Kind::Ssh { host, via } => Some(ssh_close_argv(host, via.as_deref(), &control_dir())),
-        Kind::Kube { .. } | Kind::Ecs { .. } => None,
+        Kind::Kube { .. } | Kind::Ecs { .. } | Kind::Cloud { .. } => None,
     }
 }
 
@@ -349,7 +445,8 @@ mod tests {
             "kubectl --context prod --request-timeout=20s get pods -A -o json"
         );
         for bad in [
-            &["exec", "pod", "--", "sh"][..],
+            &["describe", "pod", "x"][..],
+            &["exec", "pod", "--", "sh"],
             &["delete", "pod", "x"],
             &["scale", "deploy/x"],
             &["config", "use-context", "x"],
@@ -357,6 +454,17 @@ mod tests {
         ] {
             assert!(kubectl_argv("prod", bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            pod_logs_argv("prod", "shop", "api-1").unwrap().join(" "),
+            "kubectl --context prod --request-timeout=20s logs --namespace shop api-1 --all-containers --tail=200 --timestamps --prefix"
+        );
+        assert!(pod_logs_argv("prod", "shop", "--all").is_err());
+        assert!(
+            pod_events_argv("prod", "shop", "api-1")
+                .unwrap()
+                .join(" ")
+                .contains("--field-selector=involvedObject.name=api-1")
+        );
         assert_eq!(
             parse_contexts("prod\n arn:aws:eks:eu-west-1:111122223333:cluster/x \n\n"),
             vec!["prod", "arn:aws:eks:eu-west-1:111122223333:cluster/x"]
@@ -390,6 +498,38 @@ mod tests {
             parse_clusters(r#"{"clusterArns":["arn:aws:ecs:eu-west-1:111122223333:cluster/shop","arn:aws:ecs:eu-west-1:111122223333:cluster/jobs"]}"#).unwrap(),
             vec!["shop", "jobs"]
         );
+    }
+
+    #[test]
+    fn each_cloud_only_lists() {
+        let az = cloud_argv(
+            Cloud::Azure,
+            Some("00000000-0000-0000-0000-000000000001"),
+            Some("shop"),
+        )
+        .unwrap();
+        assert_eq!(
+            az.join(" "),
+            "az containerapp list --subscription 00000000-0000-0000-0000-000000000001 --resource-group shop --output json --only-show-errors"
+        );
+        let run = cloud_argv(Cloud::Google, None, Some("europe-west4")).unwrap();
+        assert_eq!(
+            run.join(" "),
+            "gcloud run services list --region europe-west4 --format=json --quiet"
+        );
+        let st = cloud_argv(Cloud::Stackit, Some("p-1"), None).unwrap();
+        assert_eq!(
+            st.join(" "),
+            "stackit server list --project-id p-1 --output-format json"
+        );
+        for bad in [
+            &["containerapp", "delete"][..],
+            &["vm", "restart"],
+            &["run", "deploy"],
+            &[],
+        ] {
+            assert!(read_argv("az", bad, &[]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
