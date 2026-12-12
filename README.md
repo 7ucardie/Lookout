@@ -3,8 +3,9 @@
 Your other computers and clusters next to your Mac, many at once, read only.
 
 - **Computers over ssh**, also behind a jump host or proxy: what the Patina suite's command lines say
-  there. Processes (`redline-cli`), disks (`rustdu-cli`) and what stands out (`scout-cli`), plus an
-  overview of the machine and which of those are installed. Handy for a Linux box where you run the
+  there. Processes (`redline-cli`), disks (`rustdu-cli`), connections and listening ports
+  (`relay-cli`), what starts by itself (`ignition-cli`: systemd units, cron, autostart) and what stands
+  out (`scout-cli`), plus an overview of the machine and which of those are installed. Handy for a Linux box where you run the
   Claude CLI or another agent: you see what it runs and how busy the machine is.
 - **Kubernetes clusters over kubectl**: nodes, pods, deployments and events. Any context in your
   kubeconfig, so EKS (`aws eks update-kubeconfig`), AKS (`az aks get-credentials`), GKE (`gcloud
@@ -40,6 +41,8 @@ Part of the [Patina](https://github.com/7ucardie/Patina) suite, and an app of it
 | Computer | Overview | `uname -snrm; uptime` and whether the three CLIs are installed |
 | Computer | Processes | `redline-cli --json --sort cpu -n 200` |
 | Computer | Disk | `rustdu-cli --json --volumes` |
+| Computer | Network | `relay-cli --json -n 300` |
+| Computer | Startup | `ignition-cli --json` |
 | Computer | Findings | `scout-cli --json` |
 | Cluster | Nodes, Pods, Deployments, Events | `kubectl --context <context> get <kind> [--all-namespaces] -o json` |
 | ECS | Services | `aws ecs list-services`, then `describe-services` ten at a time |
@@ -67,8 +70,13 @@ To install the CLIs on a Linux computer, for the user Lookout logs in as:
 ```sh
 cargo install --git https://github.com/7ucardie/Redline --bin redline-cli
 cargo install --git https://github.com/7ucardie/RustDU --bin rustdu-cli
+cargo install --git https://github.com/7ucardie/Relay --bin relay-cli
+cargo install --git https://github.com/7ucardie/Ignition --bin ignition-cli
 cargo install --git https://github.com/7ucardie/Scout --bin scout-cli
 ```
+
+Or without Rust on the server: each app's release has `<app>-cli-<version>-linux-amd64.tar.gz` and
+`-arm64.tar.gz`; unpack them into `~/.local/bin`.
 
 ## The list
 
@@ -110,8 +118,10 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
 
 ## Not yet
 
-- Linux versions of Relay (connections) and Ignition (systemd units, cron), so a computer shows those
-  too.
+- Per-connection traffic on a Linux server: Linux does not count it for an unprivileged program.
+- Acting on a target. Lookout only reads; acting on the Mac is [Contain](https://github.com/7ucardie/Contain)'s.
+
+**Flows:** [docs/FLOWS.md](docs/FLOWS.md).
 
 ## Layout
 

@@ -11,6 +11,8 @@ pub enum View {
     Overview,
     Processes,
     Disk,
+    Network,
+    Startup,
     Findings,
     Nodes,
     Pods,
@@ -29,6 +31,8 @@ impl View {
             View::Overview => "Overview",
             View::Processes => "Processes",
             View::Disk => "Disk",
+            View::Network => "Network",
+            View::Startup => "Startup",
             View::Findings => "Findings",
             View::Nodes => "Nodes",
             View::Pods => "Pods",
@@ -47,6 +51,8 @@ impl View {
             View::Overview => "overview",
             View::Processes => "processes",
             View::Disk => "disk",
+            View::Network => "network",
+            View::Startup => "startup",
             View::Findings => "findings",
             View::Nodes => "nodes",
             View::Pods => "pods",
@@ -65,10 +71,12 @@ impl View {
     }
 }
 
-pub const ALL: [View; 13] = [
+pub const ALL: [View; 15] = [
     View::Overview,
     View::Processes,
     View::Disk,
+    View::Network,
+    View::Startup,
     View::Findings,
     View::Nodes,
     View::Pods,
@@ -83,7 +91,14 @@ pub const ALL: [View; 13] = [
 
 pub fn views_for(kind: &Kind) -> &'static [View] {
     match kind {
-        Kind::Ssh { .. } => &[View::Overview, View::Processes, View::Disk, View::Findings],
+        Kind::Ssh { .. } => &[
+            View::Overview,
+            View::Processes,
+            View::Disk,
+            View::Network,
+            View::Startup,
+            View::Findings,
+        ],
         Kind::Kube { .. } => &[View::Nodes, View::Pods, View::Deployments, View::Events],
         Kind::Ecs { .. } => &[View::Services, View::Tasks],
         Kind::Cloud { cloud, .. } => match cloud {
@@ -97,7 +112,7 @@ pub fn views_for(kind: &Kind) -> &'static [View] {
 /// The overview's script: who the machine is, how busy, and which of the suite's command lines it
 /// has. Only reads.
 pub const OVERVIEW: &str = "uname -snrm; uptime; \
-     for c in redline-cli rustdu-cli scout-cli; do command -v \"$c\" >/dev/null 2>&1 \
+     for c in redline-cli rustdu-cli relay-cli ignition-cli scout-cli; do command -v \"$c\" >/dev/null 2>&1 \
      && echo \"$c: installed\" || echo \"$c: not installed\"; done";
 
 /// The command line for one view of one target. Never `--args`: command lines stay on the target.
@@ -114,6 +129,10 @@ pub fn argv(t: &Target, view: View, control: &Path) -> Result<Vec<String>, Strin
                     &["redline-cli", "--json", "--sort", "cpu", "-n", "200"],
                 ),
                 View::Disk => ssh_argv(host, via, control, &["rustdu-cli", "--json", "--volumes"]),
+                View::Network => {
+                    ssh_argv(host, via, control, &["relay-cli", "--json", "-n", "300"])
+                }
+                View::Startup => ssh_argv(host, via, control, &["ignition-cli", "--json"]),
                 View::Findings => ssh_argv(host, via, control, &["scout-cli", "--json"]),
                 _ => return Err(format!("{} is not a view of a computer", view.name())),
             })
@@ -186,6 +205,8 @@ pub fn parse(view: View, out: &str, now: i64) -> Result<Table, String> {
         View::Overview => unreachable!(),
         View::Processes => processes(&v),
         View::Disk => disk(&v),
+        View::Network => network(&v),
+        View::Startup => startup(&v),
         View::Findings => findings(&v),
         View::Nodes => nodes(&v, now),
         View::Pods => pods(&v, now),
@@ -324,6 +345,75 @@ fn disk(v: &Value) -> Table {
             bytes(n("used")),
             bytes(n("free")),
             full,
+        ]);
+    }
+    t
+}
+
+fn network(v: &Value) -> Table {
+    let mut t = Table::new(
+        &[
+            "PID", "Process", "Proto", "Local", "Remote", "State", "In/s", "Out/s",
+        ],
+        &[0, 6, 7],
+    );
+    let end = |addr: &Value, port: &Value| {
+        let port = port.as_u64().map_or("*".to_string(), |p| p.to_string());
+        match addr.as_str() {
+            Some(a) if a.contains(':') => format!("[{a}]:{port}"),
+            Some(a) => format!("{a}:{port}"),
+            None => format!("*:{port}"),
+        }
+    };
+    for c in v
+        .get("connections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let remote = if c["remote_port"].is_null() && c["remote_address"].is_null() {
+            String::new()
+        } else {
+            end(&c["remote_address"], &c["remote_port"])
+        };
+        let rate = |k: &str| {
+            c[k].as_f64()
+                .filter(|r| *r > 0.0)
+                .map(|r| format!("{}/s", bytes(r)))
+                .unwrap_or_default()
+        };
+        t.rows.push(vec![
+            s(c, "pid"),
+            s(c, "process"),
+            s(c, "proto"),
+            end(&c["local_address"], &c["local_port"]),
+            remote,
+            s(c, "state"),
+            rate("rate_in"),
+            rate("rate_out"),
+        ]);
+    }
+    t
+}
+
+fn startup(v: &Value) -> Table {
+    let mut t = Table::new(
+        &["Name", "Kind", "Scope", "State", "Starts", "Program"],
+        &[],
+    );
+    for i in v
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        t.rows.push(vec![
+            s(i, "name"),
+            s(i, "kind"),
+            s(i, "scope"),
+            s(i, "state"),
+            s(i, "starts"),
+            s(i, "program"),
         ]);
     }
     t
@@ -993,6 +1083,37 @@ mod tests {
         assert_eq!(f.rows[0][..2], ["worth a look", "devserver"]);
         assert!(f.note.unwrap().starts_with("Not the whole picture"));
         assert!(parse(View::Disk, "bash: rustdu-cli: command not found", NOW).is_err());
+    }
+
+    #[test]
+    fn a_servers_connections_and_startup_items() {
+        let net = r#"{"addresses":true,"names":false,"connections":[{"pid":812,"process":"nginx","path":"/usr/sbin/nginx","proto":"TCP4","state":"Listen","rate_in":0,"rate_out":0,"local_port":443,"remote_port":null,"local_address":null,"remote_address":null},{"pid":901,"process":"agent","proto":"TCP6","state":"Established","rate_in":2048,"rate_out":0,"local_port":51000,"remote_port":443,"local_address":"2001:db8::5","remote_address":"2001:db8::9"}]}"#;
+        let t = parse(View::Network, net, NOW).unwrap();
+        assert_eq!(
+            t.rows[0],
+            vec!["812", "nginx", "TCP4", "*:443", "", "Listen", "", ""]
+        );
+        assert_eq!(
+            t.rows[1][3..7],
+            [
+                "[2001:db8::5]:51000",
+                "[2001:db8::9]:443",
+                "Established",
+                "2.0 KB/s"
+            ]
+        );
+        let st = r#"{"items":[{"name":"backup.timer","kind":"Timer","scope":"System","state":"Loaded","starts":"*-*-* 03:00:00","program":null}]}"#;
+        assert_eq!(
+            parse(View::Startup, st, NOW).unwrap().rows[0],
+            vec![
+                "backup.timer",
+                "Timer",
+                "System",
+                "Loaded",
+                "*-*-* 03:00:00",
+                ""
+            ]
+        );
     }
 
     #[test]
