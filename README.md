@@ -12,6 +12,11 @@ Your other computers and clusters next to your Mac, many at once, read only.
 - **ECS clusters over the aws CLI**: services (running against desired, the rollout, the task
   definition) and tasks (status, why one stopped, each container and its exit code), with your own
   profile and region.
+- **Pods up close**: click a pod for the last 200 lines of every container's log and its events. Not
+  `kubectl describe`, which prints the environment variables of the pod's spec, often secrets.
+- **Container Apps, Cloud Run and STACKIT** through their own CLIs: `az containerapp list`, `gcloud run
+  services list` and `stackit server list`, with your subscription or project and resource group or
+  region, or the CLI's defaults. Azure VMs: run `az ssh config` once and add them as ssh computers.
 - **Many at once**: every connected target has a session of its own, and **All connected** shows the
   same view of all of them in one table, with the target's name first.
 - **Why was it refused?** A 403 can come from your own role or from a rule above it. Lookout reads the
@@ -33,6 +38,10 @@ Part of the [Patina](https://github.com/7ucardie/Patina) suite, and an app of it
 | Cluster | Nodes, Pods, Deployments, Events | `kubectl --context <context> get <kind> [--all-namespaces] -o json` |
 | ECS | Services | `aws ecs list-services`, then `describe-services` ten at a time |
 | ECS | Tasks | `aws ecs list-tasks`, then `describe-tasks` a hundred at a time |
+| Cluster | a pod's logs and events | `kubectl logs --tail=200 --all-containers`, `kubectl get events --field-selector involvedObject.name=<pod>` |
+| Azure | Container Apps | `az containerapp list [--subscription] [--resource-group] --output json` |
+| Google Cloud | Cloud Run | `gcloud run services list [--project] [--region] --format=json` |
+| STACKIT | Servers | `stackit server list --project-id <id> [--region] --output-format json` |
 
 Over ssh, each command runs as `ssh -o BatchMode=yes … [-J <jump host>] <host> -- <command>`, with
 one shared connection per target (`ControlMaster`, closed when you disconnect). `kubectl` is only ever
@@ -65,6 +74,9 @@ devbox = ssh devbox
 web-1 = ssh admin@web-1.example.com via bastion.example.com
 prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod
 shop = ecs shop profile prod region eu-west-1
+apps = azure subscription <id> group shop
+run = gcp project example-project region europe-west4
+edge = stackit project <id>
 ```
 
 ## Privacy
@@ -92,7 +104,6 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
 
 ## Not yet
 
-- Azure VMs through `az ssh vm`, Azure Container Apps, Google Cloud Run and STACKIT.
 - Linux versions of Relay (connections) and Ignition (systemd units, cron), so a computer shows those
   too.
 

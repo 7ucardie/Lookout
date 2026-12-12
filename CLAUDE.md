@@ -17,7 +17,7 @@ cargo test --locked
 They run on macOS and Linux alike: Lookout runs `ssh` and `kubectl` and reads what they print, and
 the tests use a fake `command::Run` and fixtures. Keep parsing in plain functions with a fixture test:
 `targets::parse`, `render`, `check`, `command::quote`, `ssh_argv`, `kubectl_argv`, `parse_contexts`,
-`search_path`, `aws_argv`, `parse_clusters`, `ecs::fetch` (with a fake per operation), `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
+`search_path`, `aws_argv`, `read_argv`, `cloud_argv`, `pod_logs_argv`, `pod_events_argv`, `parse_clusters`, `ecs::fetch` (with a fake per operation), `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
 `sort_rows`, `tools::first_missing`, `missing_from_error`, `install_hint`, `denied::explain` (a fixture per cloud and layer), `session::fetch`, `cli::parse`,
 `answer`, and for the window `item_actions`, `wanted`, `menus`. Fixtures use documentation addresses
 (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::), example.com and account 111122223333, never real
@@ -29,7 +29,9 @@ ones.
   over ssh (never `--args`), `kubectl get` and `aws ecs list-*`/`describe-*`. `command::kubectl_argv`
   refuses every verb but `get` and `top`, and `command::aws_argv` every operation but `list-*` and
   `describe-*`, so `exec`, `delete`, `scale`, `apply`, `execute-command` and `update-service` can never
-  run, whoever asks.
+  run, whoever asks. The cloud CLIs go through `command::read_argv`, which refuses a command whose
+  last word is not `list`, `show` or `describe`. kubectl may also run `logs` for one pod; never
+  `describe`, which prints a pod spec's environment variables.
 - It reaches a target only through the user's own tools (`ssh`, `kubectl`, `aws` and the cloud CLIs
   kubectl calls for a token), so their config, keys, proxies and logins apply. Lookout stores no secret and
   never asks for a password: ssh runs with `BatchMode=yes`.

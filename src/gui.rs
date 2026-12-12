@@ -5,7 +5,7 @@
 use crate::command::{self, Run};
 use crate::menu::{Menu, MenuItem};
 use crate::session::{Msg, Problem, Session};
-use crate::targets::{self, Kind, Target};
+use crate::targets::{self, Cloud, Kind, Target};
 use crate::views::{self, Table, View};
 use eframe::egui;
 use std::collections::HashMap;
@@ -56,12 +56,25 @@ struct Entry {
     at: Instant,
 }
 
+/// A pod's logs and its events, as one answer.
+type PodAnswer = (Result<String, String>, Result<Table, String>);
+
+struct Pod {
+    target: String,
+    namespace: String,
+    name: String,
+    logs: Option<Result<String, String>>,
+    events: Option<Result<Table, String>>,
+    rx: Option<Receiver<PodAnswer>>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AddKind {
     #[default]
     Ssh,
     Kube,
     Ecs,
+    Cloud(Cloud),
 }
 
 /// The Add sheet. Contexts come from kubectl, clusters from `aws ecs list-clusters`, on threads.
@@ -78,6 +91,9 @@ struct Add {
     profile: String,
     region: String,
     clusters: Option<Result<Vec<String>, String>>,
+    /// A cloud's subscription or project, and its resource group or region.
+    scope: String,
+    place: String,
     error: Option<String>,
 }
 
@@ -101,11 +117,19 @@ impl Add {
                 profile: optional(&self.profile),
                 region: optional(&self.region),
             },
+            AddKind::Cloud(cloud) => Kind::Cloud {
+                cloud,
+                scope: optional(&self.scope),
+                place: optional(&self.place),
+            },
         };
         let name = optional(&self.name).unwrap_or_else(|| match self.kind {
             AddKind::Ssh => self.host.trim().into(),
             AddKind::Kube => self.context.trim().into(),
             AddKind::Ecs => self.cluster.trim().into(),
+            AddKind::Cloud(cloud) => optional(&self.place)
+                .or(optional(&self.scope))
+                .unwrap_or_else(|| cloud.word().into()),
         });
         Target { name, kind }
     }
@@ -128,6 +152,8 @@ pub struct App {
     /// The tools missing on this Mac, looked for on a thread when the Add sheet opens.
     missing_here: Option<Vec<&'static str>>,
     missing_rx: Option<Receiver<Vec<&'static str>>>,
+    /// The pod picked in the Pods view, and its logs and events, asked on a thread.
+    pod: Option<Pod>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: egui::Context,
@@ -163,6 +189,7 @@ impl App {
             clusters_rx: None,
             missing_here: None,
             missing_rx: None,
+            pod: None,
             tx,
             rx,
             wake: ctx.clone(),
@@ -416,6 +443,7 @@ impl App {
         self.list(ui, &mut todo);
         self.top_bar(ui, &mut todo);
         self.status_bar(ui);
+        self.pod_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.body(ui, &mut todo));
         if let Some((name, a)) = todo {
             self.apply(&ctx, &name, a);
@@ -610,7 +638,10 @@ impl App {
                     Some(Err(p)) => problem(ui, p),
                     Some(Ok(t)) => {
                         let t = t.clone();
-                        self.table(ui, &t);
+                        let picked = self.table(ui, &t, self.view == View::Pods);
+                        if let Some(row) = picked {
+                            self.pick_pod(&name, &row);
+                        }
                     }
                 }
             }
@@ -651,12 +682,129 @@ impl App {
                 let refs: Vec<(&str, &Table)> =
                     parts.iter().map(|(n, t)| (n.as_str(), t)).collect();
                 let merged = views::merge(&refs);
-                self.table(ui, &merged);
+                self.table(ui, &merged, false);
             }
         }
     }
 
-    fn table(&mut self, ui: &mut egui::Ui, t: &Table) {
+    /// Asks for a pod's logs and events, on a thread.
+    fn pick_pod(&mut self, target: &str, row: &[String]) {
+        let (Some(namespace), Some(name)) = (row.first(), row.get(1)) else {
+            return;
+        };
+        let Some(Kind::Kube { context }) = self.target(target).map(|t| t.kind.clone()) else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let (run, wake) = (self.run.clone(), self.wake.clone());
+        let (ns, pod) = (namespace.clone(), name.clone());
+        std::thread::spawn(move || {
+            let logs = command::pod_logs_argv(&context, &ns, &pod).and_then(|a| run.run(&a));
+            let events = command::pod_events_argv(&context, &ns, &pod)
+                .and_then(|a| run.run(&a))
+                .and_then(|o| views::parse(View::Events, &o, crate::session::unix_now()));
+            let _ = tx.send((logs, events));
+            wake.request_repaint();
+        });
+        self.pod = Some(Pod {
+            target: target.to_string(),
+            namespace: namespace.clone(),
+            name: name.clone(),
+            logs: None,
+            events: None,
+            rx: Some(rx),
+        });
+    }
+
+    fn pod_panel(&mut self, ui: &mut egui::Ui) {
+        let show = self.view == View::Pods
+            && self
+                .pod
+                .as_ref()
+                .is_some_and(|p| self.selection == Selection::One(p.target.clone()));
+        if !show {
+            return;
+        }
+        let mut close = false;
+        egui::Panel::bottom("lookout-pod")
+            .resizable(true)
+            .default_size(260.0)
+            .show(ui, |ui| {
+                let Some(p) = &mut self.pod else {
+                    return;
+                };
+                if let Some(rx) = &p.rx
+                    && let Ok((logs, events)) = rx.try_recv()
+                {
+                    p.logs = Some(logs);
+                    p.events = Some(events);
+                    p.rx = None;
+                }
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{}/{}", p.namespace, p.name));
+                    ui.weak("the last 200 lines of every container, and its events");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if p.rx.is_some() {
+                    ui.spinner();
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if let Some(Ok(t)) = &p.events {
+                            for r in &t.rows {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}  {}  {}  {}",
+                                        r[0], r[2], r[3], r[5]
+                                    ))
+                                    .small()
+                                    .color(
+                                        if r[2] == "Warning" {
+                                            ui.visuals().warn_fg_color
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        },
+                                    ),
+                                );
+                            }
+                            ui.separator();
+                        }
+                        match &p.logs {
+                            Some(Ok(text)) if text.trim().is_empty() => {
+                                ui.weak("No log lines.");
+                            }
+                            Some(Ok(text)) => {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).monospace().small())
+                                        .wrap(),
+                                );
+                            }
+                            Some(Err(e)) => {
+                                let why =
+                                    crate::denied::explain(e).map_or(e.clone(), |d| d.title());
+                                ui.label(
+                                    egui::RichText::new(why).color(ui.visuals().warn_fg_color),
+                                );
+                            }
+                            None => {}
+                        }
+                    });
+            });
+        if close {
+            self.pod = None;
+        }
+    }
+
+    /// Draws a table; with `pick`, a click on a row returns it.
+    fn table(&mut self, ui: &mut egui::Ui, t: &Table, pick: bool) -> Option<Vec<String>> {
         if let Some(note) = &t.note {
             ui.weak(note);
         }
@@ -672,12 +820,15 @@ impl App {
                     "Nothing matches the search."
                 });
             });
-            return;
+            return None;
         }
         use egui_extras::{Column, TableBuilder};
         ui.style_mut().interaction.selectable_labels = false;
         let n = t.columns.len();
         let mut b = TableBuilder::new(ui).striped(true).resizable(true);
+        if pick {
+            b = b.sense(egui::Sense::click());
+        }
         for i in 0..n {
             b = b.column(if i + 1 == n {
                 Column::remainder().clip(true)
@@ -686,6 +837,7 @@ impl App {
             });
         }
         let mut clicked = None;
+        let mut picked: Option<Vec<String>> = None;
         // The overview is label and value: no header to sort by.
         let height = if t.columns.iter().all(String::is_empty) {
             0.0
@@ -729,14 +881,21 @@ impl App {
                         }
                     });
                 }
+                if pick && row.response().clicked() {
+                    picked = Some(r.clone());
+                }
             });
         });
+        if picked.is_some() {
+            return picked;
+        }
         if let Some(i) = clicked {
             self.sort = match self.sort {
                 Some((s, d)) if s == i => Some((i, !d)),
                 _ => Some((i, t.numeric.contains(&i))),
             };
         }
+        None
     }
 
     fn add_sheet(&mut self, ctx: &egui::Context) {
@@ -780,10 +939,18 @@ impl App {
                 ui.selectable_value(&mut add.kind, AddKind::Kube, "Cluster (kubectl)");
                 ui.selectable_value(&mut add.kind, AddKind::Ecs, "ECS (aws)");
             });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut add.kind, AddKind::Cloud(Cloud::Azure), "Container Apps (az)");
+                ui.selectable_value(&mut add.kind, AddKind::Cloud(Cloud::Google), "Cloud Run (gcloud)");
+                ui.selectable_value(&mut add.kind, AddKind::Cloud(Cloud::Stackit), "STACKIT (stackit)");
+            });
             let tool = match add.kind {
                 AddKind::Ssh => "ssh",
                 AddKind::Kube => "kubectl",
                 AddKind::Ecs => "aws",
+                AddKind::Cloud(Cloud::Azure) => "az",
+                AddKind::Cloud(Cloud::Google) => "gcloud",
+                AddKind::Cloud(Cloud::Stackit) => "stackit",
             };
             if self.missing_here.as_ref().is_some_and(|m| m.contains(&tool)) {
                 let hint = crate::tools::install_hint(tool)
@@ -798,7 +965,20 @@ impl App {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut add.name);
                 ui.end_row();
-                if add.kind == AddKind::Ecs {
+                if let AddKind::Cloud(cloud) = add.kind {
+                    let (a, b) = cloud.keys();
+                    let required = cloud == Cloud::Stackit;
+                    ui.label(capital(a));
+                    ui.add(egui::TextEdit::singleline(&mut add.scope).hint_text(if required {
+                        "required"
+                    } else {
+                        "the CLI's default if empty"
+                    }));
+                    ui.end_row();
+                    ui.label(capital(b));
+                    ui.add(egui::TextEdit::singleline(&mut add.place).hint_text("all if empty"));
+                    ui.end_row();
+                } else if add.kind == AddKind::Ecs {
                     ui.label("Profile");
                     ui.add(egui::TextEdit::singleline(&mut add.profile).hint_text("default if empty"));
                     ui.end_row();
@@ -867,6 +1047,9 @@ impl App {
                 egui::RichText::new(match add.kind {
                     AddKind::Kube => "EKS: aws eks update-kubeconfig. AKS: az aks get-credentials. GKE: gcloud container clusters get-credentials. Lookout only runs kubectl get.",
                     AddKind::Ecs => "Uses your own aws CLI and its login (aws sso login). Lookout only runs aws ecs list-* and describe-*.",
+                    AddKind::Cloud(Cloud::Azure) => "Uses your own az and its login (az login, and az extension add -n containerapp). Lookout only runs az containerapp list.",
+                    AddKind::Cloud(Cloud::Google) => "Uses your own gcloud and its login (gcloud auth login). Lookout only runs gcloud run services list.",
+                    AddKind::Cloud(Cloud::Stackit) => "Uses your own stackit CLI and its login (stackit auth login). Lookout only runs stackit server list. For SKE clusters, add their kubeconfig as a kubectl cluster.",
                     AddKind::Ssh => "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs redline-cli, rustdu-cli and scout-cli if they are installed.",
                 })
                 .small()
@@ -931,6 +1114,12 @@ impl App {
             None => {}
         }
     }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
 fn first_line(s: &str) -> &str {
