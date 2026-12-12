@@ -1,5 +1,5 @@
 [package]
-name = "lookout"
+name = "patina-lookout"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -8,6 +8,14 @@ license = "MIT"
 keywords = ["ssh", "kubernetes", "monitoring", "eks", "remote"]
 categories = ["command-line-utilities", "development-tools"]
 repository = "https://github.com/7ucardie/Lookout"
+
+# The crate is patina-lookout on crates.io; the library and the program keep their names.
+[lib]
+name = "lookout"
+
+[[bin]]
+name = "lookout"
+path = "src/main.rs"
 
 [[bin]]
 name = "lookout-cli"
