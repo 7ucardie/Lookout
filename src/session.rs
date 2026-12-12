@@ -3,7 +3,8 @@
 
 use crate::command::{self, Run};
 use crate::denied::{self, Denied};
-use crate::targets::Target;
+use crate::ecs;
+use crate::targets::{Kind, Target};
 use crate::views::{self, Table, View};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -55,6 +56,22 @@ pub fn fetch(t: &Target, view: View, run: &dyn Run, now: i64) -> Result<Table, P
             text,
         }
     };
+    if let Kind::Ecs {
+        cluster,
+        profile,
+        region,
+    } = &t.kind
+    {
+        return ecs::fetch(
+            cluster,
+            profile.as_deref(),
+            region.as_deref(),
+            view,
+            run,
+            now,
+        )
+        .map_err(problem);
+    }
     let argv = views::argv(t, view, &command::control_dir()).map_err(problem)?;
     let out = run.run(&argv).map_err(problem)?;
     views::parse(view, &out, now).map_err(problem)
@@ -149,7 +166,6 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::targets::Kind;
     use std::sync::mpsc::channel;
 
     struct Fake(Mutex<Vec<String>>, Result<String, String>);

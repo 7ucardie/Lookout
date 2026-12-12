@@ -12,7 +12,8 @@ pub const USAGE: &str =
 usage:
   lookout-cli                      the list
   lookout-cli <name> [view]        a view of one: overview, processes, disk, findings
-                                   (computers) or nodes, pods, deployments, events (clusters)
+                                   (computers), nodes, pods, deployments, events (clusters)
+                                   or services, tasks (ECS)
   --json                           JSON instead of a table
   -h, --help, -V, --version";
 

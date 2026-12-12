@@ -9,6 +9,9 @@ Your other computers and clusters next to your Mac, many at once, read only.
 - **Kubernetes clusters over kubectl**: nodes, pods, deployments and events. Any context in your
   kubeconfig, so EKS (`aws eks update-kubeconfig`), AKS (`az aks get-credentials`), GKE (`gcloud
   container clusters get-credentials`) and every other cluster.
+- **ECS clusters over the aws CLI**: services (running against desired, the rollout, the task
+  definition) and tasks (status, why one stopped, each container and its exit code), with your own
+  profile and region.
 - **Many at once**: every connected target has a session of its own, and **All connected** shows the
   same view of all of them in one table, with the target's name first.
 - **Why was it refused?** A 403 can come from your own role or from a rule above it. Lookout reads the
@@ -28,11 +31,14 @@ Part of the [Patina](https://github.com/7ucardie/Patina) suite, and an app of it
 | Computer | Disk | `rustdu-cli --json --volumes` |
 | Computer | Findings | `scout-cli --json` |
 | Cluster | Nodes, Pods, Deployments, Events | `kubectl --context <context> get <kind> [--all-namespaces] -o json` |
+| ECS | Services | `aws ecs list-services`, then `describe-services` ten at a time |
+| ECS | Tasks | `aws ecs list-tasks`, then `describe-tasks` a hundred at a time |
 
 Over ssh, each command runs as `ssh -o BatchMode=yes … [-J <jump host>] <host> -- <command>`, with
 one shared connection per target (`ControlMaster`, closed when you disconnect). `kubectl` is only ever
 run with `get` (and `top`): `exec`, `delete`, `scale` and every other verb are refused before they
-run. Only the view on screen is asked for, every 5 seconds; a target off screen is asked once when it
+run. `aws` is only ever run with `list-*` and `describe-*` operations, with `--profile` and
+`--region` when you gave them. Only the view on screen is asked for, every 5 seconds; a target off screen is asked once when it
 connects, then idles.
 
 To install the CLIs on a Linux computer, for the user Lookout logs in as:
@@ -52,11 +58,12 @@ Linux), one line each, editable by hand:
 devbox = ssh devbox
 web-1 = ssh admin@web-1.example.com via bastion.example.com
 prod = kube arn:aws:eks:eu-west-1:111122223333:cluster/prod
+shop = ecs shop profile prod region eu-west-1
 ```
 
 ## Privacy
 
-Lookout only reads, through your own `ssh` and `kubectl`, so your config, keys, proxies and cloud
+Lookout only reads, through your own `ssh`, `kubectl` and `aws`, so your config, keys, proxies and cloud
 logins apply and Lookout stores no secret. It never asks for a password. Nothing goes anywhere but
 these commands to the targets you added, and what they answer comes back to your Mac. Command lines
 of remote processes are never asked for.
@@ -79,7 +86,7 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
 
 ## Not yet
 
-- ECS (`aws ecs list-services`, `describe-tasks`) and Azure VMs through `az ssh vm`.
+- Azure VMs through `az ssh vm`, Azure Container Apps, Google Cloud Run and STACKIT.
 - Linux versions of Relay (connections) and Ignition (systemd units, cron), so a computer shows those
   too.
 
@@ -89,6 +96,7 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
 src/targets.rs   the list: parsing, checking, saving
 src/command.rs   ssh and kubectl command lines, quoting, the runner with a time limit
 src/views.rs     each view's command and the table it becomes
+src/ecs.rs       ECS: list, then describe in batches
 src/denied.rs    which layer refused a request, per cloud
 src/session.rs   a session per connected target, on its own thread
 src/gui.rs       the window

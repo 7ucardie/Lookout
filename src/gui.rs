@@ -56,17 +56,59 @@ struct Entry {
     at: Instant,
 }
 
-/// The Add sheet. Contexts come from kubectl on a thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AddKind {
+    #[default]
+    Ssh,
+    Kube,
+    Ecs,
+}
+
+/// The Add sheet. Contexts come from kubectl, clusters from `aws ecs list-clusters`, on threads.
 #[derive(Default)]
 struct Add {
-    kube: bool,
+    kind: AddKind,
     name: String,
     host: String,
     via: String,
     context: String,
     contexts: Option<Result<Vec<String>, String>>,
     asked: bool,
+    cluster: String,
+    profile: String,
+    region: String,
+    clusters: Option<Result<Vec<String>, String>>,
     error: Option<String>,
+}
+
+fn optional(s: &str) -> Option<String> {
+    Some(s.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+impl Add {
+    /// The target the sheet describes; the name falls back to the host, context or cluster.
+    fn target(&self) -> Target {
+        let kind = match self.kind {
+            AddKind::Ssh => Kind::Ssh {
+                host: self.host.trim().into(),
+                via: optional(&self.via),
+            },
+            AddKind::Kube => Kind::Kube {
+                context: self.context.trim().into(),
+            },
+            AddKind::Ecs => Kind::Ecs {
+                cluster: self.cluster.trim().into(),
+                profile: optional(&self.profile),
+                region: optional(&self.region),
+            },
+        };
+        let name = optional(&self.name).unwrap_or_else(|| match self.kind {
+            AddKind::Ssh => self.host.trim().into(),
+            AddKind::Kube => self.context.trim().into(),
+            AddKind::Ecs => self.cluster.trim().into(),
+        });
+        Target { name, kind }
+    }
 }
 
 pub struct App {
@@ -82,6 +124,7 @@ pub struct App {
     sort: Option<(usize, bool)>,
     add: Option<Add>,
     contexts_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    clusters_rx: Option<Receiver<Result<Vec<String>, String>>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: egui::Context,
@@ -114,6 +157,7 @@ impl App {
             sort: None,
             add: None,
             contexts_rx: None,
+            clusters_rx: None,
             tx,
             rx,
             wake: ctx.clone(),
@@ -223,6 +267,14 @@ impl App {
                 add.contexts = Some(r);
             }
             self.contexts_rx = None;
+        }
+        if let Some(rx) = &self.clusters_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            if let Some(add) = &mut self.add {
+                add.clusters = Some(r);
+            }
+            self.clusters_rx = None;
         }
     }
 
@@ -677,7 +729,7 @@ impl App {
         let Some(add) = &mut self.add else {
             return;
         };
-        if add.kube && !add.asked {
+        if add.kind == AddKind::Kube && !add.asked {
             add.asked = true;
             let (tx, rx) = channel();
             let (run, wake) = (self.run.clone(), self.wake.clone());
@@ -691,20 +743,53 @@ impl App {
             self.contexts_rx = Some(rx);
         }
         let mut done: Option<bool> = None;
+        let mut load_clusters = false;
         egui::Modal::new(egui::Id::unique("lookout-add")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading("Add a computer or cluster");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut add.kube, false, "Computer (ssh)");
-                ui.selectable_value(&mut add.kube, true, "Cluster (kubectl)");
+                ui.selectable_value(&mut add.kind, AddKind::Ssh, "Computer (ssh)");
+                ui.selectable_value(&mut add.kind, AddKind::Kube, "Cluster (kubectl)");
+                ui.selectable_value(&mut add.kind, AddKind::Ecs, "ECS (aws)");
             });
             ui.add_space(6.0);
             egui::Grid::new("lookout-add-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut add.name);
                 ui.end_row();
-                if add.kube {
+                if add.kind == AddKind::Ecs {
+                    ui.label("Profile");
+                    ui.add(egui::TextEdit::singleline(&mut add.profile).hint_text("default if empty"));
+                    ui.end_row();
+                    ui.label("Region");
+                    ui.add(egui::TextEdit::singleline(&mut add.region).hint_text("the profile's if empty"));
+                    ui.end_row();
+                    ui.label("Cluster");
+                    ui.horizontal(|ui| {
+                        match &add.clusters {
+                            Some(Ok(list)) if !list.is_empty() => {
+                                egui::ComboBox::from_id_salt("lookout-cluster")
+                                    .selected_text(if add.cluster.is_empty() { "Choose…" } else { add.cluster.as_str() })
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for c in list {
+                                            ui.selectable_value(&mut add.cluster, c.clone(), c);
+                                        }
+                                    });
+                            }
+                            _ => {
+                                ui.add(egui::TextEdit::singleline(&mut add.cluster).desired_width(200.0));
+                            }
+                        }
+                        if self.clusters_rx.is_some() {
+                            ui.spinner();
+                        } else if ui.small_button("List").on_hover_text("aws ecs list-clusters").clicked() {
+                            load_clusters = true;
+                        }
+                    });
+                    ui.end_row();
+                } else if add.kind == AddKind::Kube {
                     ui.label("Context");
                     match &add.contexts {
                         None => {
@@ -739,14 +824,20 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(if add.kube {
-                    "EKS: aws eks update-kubeconfig. AKS: az aks get-credentials. GKE: gcloud container clusters get-credentials. Lookout only runs kubectl get."
-                } else {
-                    "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs redline-cli, rustdu-cli and scout-cli if they are installed."
+                egui::RichText::new(match add.kind {
+                    AddKind::Kube => "EKS: aws eks update-kubeconfig. AKS: az aks get-credentials. GKE: gcloud container clusters get-credentials. Lookout only runs kubectl get.",
+                    AddKind::Ecs => "Uses your own aws CLI and its login (aws sso login). Lookout only runs aws ecs list-* and describe-*.",
+                    AddKind::Ssh => "Uses your own ssh, ~/.ssh/config and keys; it never asks for a password. On the computer, Lookout runs redline-cli, rustdu-cli and scout-cli if they are installed.",
                 })
                 .small()
                 .weak(),
             );
+            if let Some(Err(e)) = &add.clusters
+                && add.kind == AddKind::Ecs
+            {
+                let why = crate::denied::explain(e).map_or(e.clone(), |d| d.title());
+                ui.label(egui::RichText::new(first_line(&why)).color(ui.visuals().warn_fg_color));
+            }
             if let Some(e) = &add.error {
                 ui.label(egui::RichText::new(e).color(ui.visuals().error_fg_color));
             }
@@ -760,30 +851,28 @@ impl App {
                 }
             });
         });
+        if load_clusters {
+            let (tx, rx) = channel();
+            let (run, wake) = (self.run.clone(), self.wake.clone());
+            let (profile, region) = (optional(&add.profile), optional(&add.region));
+            std::thread::spawn(move || {
+                let r = command::aws_argv(
+                    profile.as_deref(),
+                    region.as_deref(),
+                    "ecs",
+                    "list-clusters",
+                    &[],
+                )
+                .and_then(|argv| run.run(&argv))
+                .and_then(|o| command::parse_clusters(&o));
+                let _ = tx.send(r);
+                wake.request_repaint();
+            });
+            self.clusters_rx = Some(rx);
+        }
         match done {
             Some(true) => {
-                let name = add.name.trim().to_string();
-                let t = Target {
-                    name: if name.is_empty() {
-                        if add.kube {
-                            add.context.trim().into()
-                        } else {
-                            add.host.trim().into()
-                        }
-                    } else {
-                        name
-                    },
-                    kind: if add.kube {
-                        Kind::Kube {
-                            context: add.context.trim().into(),
-                        }
-                    } else {
-                        Kind::Ssh {
-                            host: add.host.trim().into(),
-                            via: Some(add.via.trim().to_string()).filter(|v| !v.is_empty()),
-                        }
-                    },
-                };
+                let t = add.target();
                 let taken = self.targets.iter().any(|o| o.name == t.name);
                 match targets::check(&t) {
                     Err(e) => add.error = Some(e),
@@ -928,6 +1017,33 @@ mod tests {
             },
         ];
         a
+    }
+
+    #[test]
+    fn the_add_sheet_makes_a_target_of_each_kind() {
+        let mut add = Add {
+            kind: AddKind::Ecs,
+            cluster: " shop ".into(),
+            region: "eu-west-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            add.target(),
+            Target {
+                name: "shop".into(),
+                kind: Kind::Ecs {
+                    cluster: "shop".into(),
+                    profile: None,
+                    region: Some("eu-west-1".into())
+                }
+            }
+        );
+        add.kind = AddKind::Ssh;
+        add.host = "admin@198.51.100.7".into();
+        add.via = "bastion".into();
+        add.name = "web".into();
+        assert_eq!(add.target().address(), "ssh admin@198.51.100.7 via bastion");
+        assert_eq!(add.target().name, "web");
     }
 
     #[test]

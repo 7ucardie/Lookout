@@ -114,6 +114,44 @@ pub fn kubectl_argv(context: &str, args: &[&str]) -> Result<Vec<String>, String>
     Ok(v)
 }
 
+/// `aws <service> <operation> …` for reading only: an operation that does not start with `list-` or
+/// `describe-` is refused before it runs. `--no-cli-pager` because nothing can page a pipe.
+pub fn aws_argv(
+    profile: Option<&str>,
+    region: Option<&str>,
+    service: &str,
+    operation: &str,
+    args: &[&str],
+) -> Result<Vec<String>, String> {
+    if !(operation.starts_with("list-") || operation.starts_with("describe-")) {
+        return Err(format!(
+            "aws {service} {operation} is not something Lookout runs"
+        ));
+    }
+    let mut v = vec!["aws".to_string(), service.into(), operation.into()];
+    v.extend(args.iter().map(|a| a.to_string()));
+    if let Some(p) = profile {
+        v.extend(["--profile".into(), p.into()]);
+    }
+    if let Some(r) = region {
+        v.extend(["--region".into(), r.into()]);
+    }
+    v.extend(["--output".into(), "json".into(), "--no-cli-pager".into()]);
+    Ok(v)
+}
+
+/// The names of a cluster ARN list, for the Add sheet: `…:cluster/shop` is `shop`.
+pub fn parse_clusters(text: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| e.to_string())?;
+    Ok(v["clusterArns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str())
+        .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
+        .collect())
+}
+
 /// The contexts in the user's kubeconfig, for the Add sheet.
 pub fn kube_contexts_argv() -> Vec<String> {
     ["kubectl", "config", "get-contexts", "-o", "name"]
@@ -133,7 +171,7 @@ pub fn parse_contexts(text: &str) -> Vec<String> {
 pub fn close_argv(t: &Target) -> Option<Vec<String>> {
     match &t.kind {
         Kind::Ssh { host, via } => Some(ssh_close_argv(host, via.as_deref(), &control_dir())),
-        Kind::Kube { .. } => None,
+        Kind::Kube { .. } | Kind::Ecs { .. } => None,
     }
 }
 
@@ -309,6 +347,35 @@ mod tests {
         assert_eq!(
             parse_contexts("prod\n arn:aws:eks:eu-west-1:111122223333:cluster/x \n\n"),
             vec!["prod", "arn:aws:eks:eu-west-1:111122223333:cluster/x"]
+        );
+    }
+
+    #[test]
+    fn aws_only_lists_and_describes() {
+        let v = aws_argv(
+            Some("prod"),
+            Some("eu-west-1"),
+            "ecs",
+            "list-services",
+            &["--cluster", "shop"],
+        )
+        .unwrap();
+        assert_eq!(
+            v.join(" "),
+            "aws ecs list-services --cluster shop --profile prod --region eu-west-1 --output json --no-cli-pager"
+        );
+        for op in [
+            "update-service",
+            "stop-task",
+            "execute-command",
+            "run-task",
+            "delete-cluster",
+        ] {
+            assert!(aws_argv(None, None, "ecs", op, &[]).is_err(), "{op}");
+        }
+        assert_eq!(
+            parse_clusters(r#"{"clusterArns":["arn:aws:ecs:eu-west-1:111122223333:cluster/shop","arn:aws:ecs:eu-west-1:111122223333:cluster/jobs"]}"#).unwrap(),
+            vec!["shop", "jobs"]
         );
     }
 
