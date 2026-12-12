@@ -127,6 +127,16 @@ src/cli.rs       lookout-cli
 src/menu.rs      the suite's menu types
 ```
 
+## From crates.io
+
+Published as `patina-lookout` when a release is made:
+
+```sh
+cargo install patina-lookout
+```
+
+It installs `lookout` and `lookout-cli`; the library is still called `lookout` in Rust code.
+
 ## Support
 
 Free and open source (MIT). [Sponsor on GitHub](https://github.com/sponsors/evandervecht) if it helps you.
