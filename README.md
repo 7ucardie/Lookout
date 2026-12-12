@@ -34,6 +34,18 @@ Your other computers and clusters next to your Mac, many at once, read only.
 
 Part of the [Patina](https://github.com/7ucardie/Patina) suite, and an app of its own.
 
+## Install
+
+Download `lookout-<version>-darwin-arm64.tar.gz` (Apple silicon) or `-darwin-amd64.tar.gz` (Intel) from
+the [latest release](https://github.com/7ucardie/Lookout/releases/latest), unpack it and move
+`Lookout.app` to Applications. `SHA256SUMS` in the release lists the checksum of each file. The app is
+not signed with a Developer ID yet: the first time, macOS refuses to open it; allow it under System
+Settings › Privacy & Security › Open Anyway.
+
+Or [build it yourself](#build). A tag `vX.Y.Z` that matches the version in Cargo.toml makes a release:
+the Release workflow runs CI, then builds both Mac archives and `lookout-cli` for Linux, and publishes
+them.
+
 ## What it runs
 
 | Target | View | Command |
@@ -108,12 +120,24 @@ lookout-cli devbox processes   # a view as a table
 lookout-cli prod pods --json   # or as JSON
 ```
 
+Each release also has `lookout-cli` for Linux, x86-64 and arm64: `lookout-cli-<version>-linux-amd64.tar.gz`
+and `-arm64.tar.gz`, listed in `SHA256SUMS`.
+
 ## Build
 
 ```sh
 cargo run --release              # the window
 cargo run --release --bin lookout-cli
 cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+```
+
+`packaging/macos-app.sh` wraps the binary in `Lookout.app` with the icon and signs it ad hoc, or with
+`SIGN_IDENTITY` set, with your Developer ID and the hardened runtime:
+
+```sh
+cargo build --release --bin lookout
+sh packaging/macos-app.sh target/release/lookout 0.1.0 out
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-app.sh target/release/lookout 0.1.0 out
 ```
 
 ## Not yet
@@ -135,6 +159,7 @@ src/session.rs   a session per connected target, on its own thread
 src/gui.rs       the window
 src/cli.rs       lookout-cli
 src/menu.rs      the suite's menu types
+packaging/       Lookout.app for a release
 ```
 
 ## From crates.io
