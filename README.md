@@ -41,6 +41,12 @@ run. `aws` is only ever run with `list-*` and `describe-*` operations, with `--p
 `--region` when you gave them. Only the view on screen is asked for, every 5 seconds; a target off screen is asked once when it
 connects, then idles.
 
+**Your own tools first.** Before a target is asked anything, Lookout checks that the tool it needs is
+installed on this Mac (`ssh`, `kubectl` or `aws`), already in the Add sheet, and says how to install a
+missing one (`brew install kubectl`, `brew install awscli`). When kubectl's login plugin for a managed
+cluster is missing (`aws` for EKS, `kubelogin` for AKS, `gke-gcloud-auth-plugin` for GKE), it names
+that one too.
+
 To install the CLIs on a Linux computer, for the user Lookout logs in as:
 
 ```sh

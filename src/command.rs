@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 /// with a fake.
 pub trait Run: Send + Sync {
     fn run(&self, argv: &[String]) -> Result<String, String>;
+
+    /// The first of these programs that is not installed on this Mac. Fakes have them all.
+    fn first_missing<'a>(&self, _programs: &[&'a str]) -> Option<&'a str> {
+        None
+    }
 }
 
 /// Quotes one word for the remote shell that `ssh` hands its command to.
@@ -226,6 +231,14 @@ impl Default for System {
 }
 
 impl Run for System {
+    fn first_missing<'a>(&self, programs: &[&'a str]) -> Option<&'a str> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let dirs = search_path(&home, std::env::var("PATH").ok().as_deref());
+        crate::tools::first_missing(programs, &dirs, Path::is_file)
+    }
+
     fn run(&self, argv: &[String]) -> Result<String, String> {
         let (program, args) = argv.split_first().ok_or("nothing to run")?;
         let home = std::env::var_os("HOME")

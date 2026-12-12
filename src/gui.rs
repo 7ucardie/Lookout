@@ -125,6 +125,9 @@ pub struct App {
     add: Option<Add>,
     contexts_rx: Option<Receiver<Result<Vec<String>, String>>>,
     clusters_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    /// The tools missing on this Mac, looked for on a thread when the Add sheet opens.
+    missing_here: Option<Vec<&'static str>>,
+    missing_rx: Option<Receiver<Vec<&'static str>>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: egui::Context,
@@ -158,6 +161,8 @@ impl App {
             add: None,
             contexts_rx: None,
             clusters_rx: None,
+            missing_here: None,
+            missing_rx: None,
             tx,
             rx,
             wake: ctx.clone(),
@@ -267,6 +272,12 @@ impl App {
                 add.contexts = Some(r);
             }
             self.contexts_rx = None;
+        }
+        if let Some(rx) = &self.missing_rx
+            && let Ok(m) = rx.try_recv()
+        {
+            self.missing_here = Some(m);
+            self.missing_rx = None;
         }
         if let Some(rx) = &self.clusters_rx
             && let Ok(r) = rx.try_recv()
@@ -431,6 +442,9 @@ impl App {
             Some(Ok(_)) => ("connected", ok, ok),
             Some(Err(p)) if p.denied.is_some() => ("refused", bad, bad),
             Some(Err(p)) if p.missing.is_some() => ("connected, a CLI is missing", warn, warn),
+            Some(Err(p)) if p.missing_here.is_some() => {
+                ("a tool is missing on this Mac", warn, warn)
+            }
             Some(Err(_)) => ("failed", bad, bad),
         }
     }
@@ -729,6 +743,19 @@ impl App {
         let Some(add) = &mut self.add else {
             return;
         };
+        if self.missing_here.is_none() && self.missing_rx.is_none() {
+            let (tx, rx) = channel();
+            let (run, wake) = (self.run.clone(), self.wake.clone());
+            std::thread::spawn(move || {
+                let missing: Vec<&'static str> = ["ssh", "kubectl", "aws"]
+                    .into_iter()
+                    .filter(|p| run.first_missing(&[*p]).is_some())
+                    .collect();
+                let _ = tx.send(missing);
+                wake.request_repaint();
+            });
+            self.missing_rx = Some(rx);
+        }
         if add.kind == AddKind::Kube && !add.asked {
             add.asked = true;
             let (tx, rx) = channel();
@@ -753,6 +780,19 @@ impl App {
                 ui.selectable_value(&mut add.kind, AddKind::Kube, "Cluster (kubectl)");
                 ui.selectable_value(&mut add.kind, AddKind::Ecs, "ECS (aws)");
             });
+            let tool = match add.kind {
+                AddKind::Ssh => "ssh",
+                AddKind::Kube => "kubectl",
+                AddKind::Ecs => "aws",
+            };
+            if self.missing_here.as_ref().is_some_and(|m| m.contains(&tool)) {
+                let hint = crate::tools::install_hint(tool)
+                    .map_or(String::new(), |h| format!(": {h}"));
+                ui.label(
+                    egui::RichText::new(format!("{tool} is not installed on this Mac{hint}"))
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
             ui.add_space(6.0);
             egui::Grid::new("lookout-add-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
@@ -927,6 +967,26 @@ fn problem(ui: &mut egui::Ui, p: &Problem) {
                 };
                 row("How", &kind);
             });
+    } else if let Some(tool) = &p.missing_here {
+        ui.heading(format!("{tool} is not installed on this Mac"));
+        ui.add_space(4.0);
+        ui.label(format!(
+            "Lookout uses your own {tool} to reach this target. Install it, then Refresh:"
+        ));
+        match crate::tools::install_hint(tool) {
+            Some(hint) => {
+                ui.horizontal(|ui| {
+                    ui.monospace(hint);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(hint.to_string());
+                    }
+                });
+            }
+            None => {
+                ui.weak("See the tool's own installation guide.");
+            }
+        }
+        ui.weak("Lookout looks for it on your PATH and in /opt/homebrew/bin, /usr/local/bin and ~/.local/bin.");
     } else if let Some(cli) = &p.missing {
         ui.heading(format!("{cli} is not installed on this computer"));
         ui.add_space(4.0);

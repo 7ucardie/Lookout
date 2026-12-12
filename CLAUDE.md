@@ -18,7 +18,7 @@ They run on macOS and Linux alike: Lookout runs `ssh` and `kubectl` and reads wh
 the tests use a fake `command::Run` and fixtures. Keep parsing in plain functions with a fixture test:
 `targets::parse`, `render`, `check`, `command::quote`, `ssh_argv`, `kubectl_argv`, `parse_contexts`,
 `search_path`, `aws_argv`, `parse_clusters`, `ecs::fetch` (with a fake per operation), `views::argv`, `parse` (every view), `parse_time`, `age`, `merge`, `filter`,
-`sort_rows`, `denied::explain` (a fixture per cloud and layer), `session::fetch`, `cli::parse`,
+`sort_rows`, `tools::first_missing`, `missing_from_error`, `install_hint`, `denied::explain` (a fixture per cloud and layer), `session::fetch`, `cli::parse`,
 `answer`, and for the window `item_actions`, `wanted`, `menus`. Fixtures use documentation addresses
 (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::), example.com and account 111122223333, never real
 ones.
@@ -38,6 +38,8 @@ ones.
 - Nothing leaves the Mac but these commands to the targets the user added. No lookup online of its own.
 - The window never waits: each connected target has a `session::Session` on its own thread, asking
   only for the views on screen (and once on connecting); off screen every session idles.
+- A tool missing on this Mac is said before anything runs (`Run::first_missing` with
+  `tools::needed`), with how to install it; fakes in tests have every tool.
 - A refusal is explained by `denied::explain`: which layer refused (the user's role, an
   organization rule such as an AWS SCP, an Azure Policy or deny assignment, a Google Cloud org policy
   or VPC Service Controls perimeter, a permissions boundary, the cluster's RBAC) and who can change it.
