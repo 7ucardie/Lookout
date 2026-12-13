@@ -147,6 +147,13 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 
 **Flows:** [docs/FLOWS.md](docs/FLOWS.md).
 
+## Bills of materials
+
+Every CI run stores what the build is made of under its Artifacts (`bom`): an SBOM and a CBOM (the
+cryptography the crates and the system programs bring), CycloneDX 1.7, and the SBOM again in 1.6 for
+tools that read no newer. They come from Patina's action, `.github/actions/bom`, pinned to a commit;
+see [Patina's README](https://github.com/7ucardie/Patina#bills-of-materials). Releases attach them as `lookout-<version>.sbom.cdx.json` and so on, listed in `SHA256SUMS`.
+
 ## Layout
 
 ```text
