@@ -45,7 +45,7 @@ jobs:
             exit 1
           fi
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          [ "${GITHUB_REF_NAME#v}" = "$version" ] || {
+          [ "${TAG#v}" = "$version" ] || {
             echo "::error::Tag $TAG does not match version $version in Cargo.toml."
             exit 1
           }
@@ -92,9 +92,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir out
-          sh packaging/macos-app.sh target/${{ matrix.target }}/release/lookout "${GITHUB_REF_NAME#v}" out
+          sh packaging/macos-app.sh target/${{ matrix.target }}/release/lookout "${TAG#v}" out
           codesign --verify --strict --verbose=2 "out/Lookout.app"
-          tar -czf "lookout-${GITHUB_REF_NAME#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Lookout.app"
+          tar -czf "lookout-${TAG#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Lookout.app"
       - name: Upload
         run: |
           set -euo pipefail
@@ -131,7 +131,7 @@ jobs:
       - name: Archive
         run: |
           set -euo pipefail
-          tar -czf "lookout-cli-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}.tar.gz" -C target/release lookout-cli
+          tar -czf "lookout-cli-${TAG#v}-linux-${{ matrix.arch }}.tar.gz" -C target/release lookout-cli
       - name: Upload
         run: |
           set -euo pipefail
