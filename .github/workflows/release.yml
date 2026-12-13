@@ -7,6 +7,15 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # From GitHub's Actions tab, on a phone too: the tag is made on main when the release is published.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to release, like v0.3.0; it must match the version in Cargo.toml"
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -31,25 +40,29 @@ jobs:
       - name: The tag names the version in Cargo.toml
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run the release from main."
+            exit 1
+          fi
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "${GITHUB_REF_NAME#v}" = "$version" ] || {
-            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            echo "::error::Tag $TAG does not match version $version in Cargo.toml."
             exit 1
           }
       - name: Draft release
         run: |
           set -euo pipefail
-          existing="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
           if [ "$existing" = true ]; then
-            echo "Resuming the draft release for $GITHUB_REF_NAME"
+            echo "Resuming the draft release for $TAG"
             exit 0
           elif [ -n "$existing" ]; then
-            echo "::error::Release $GITHUB_REF_NAME is already published; refusing to overwrite its files."
+            echo "::error::Release $TAG is already published; refusing to overwrite its files."
             exit 1
           fi
-          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
           notes="The app is not signed with a Developer ID or notarized. On first start, allow Lookout under System Settings › Privacy & Security › Open Anyway."
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --notes "$notes" --draft $pre
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes --notes "$notes" --draft $pre
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -85,11 +98,11 @@ jobs:
       - name: Upload
         run: |
           set -euo pipefail
-          [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
-            echo "::error::Release $GITHUB_REF_NAME is no longer a draft; refusing to change its files."
+          [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $TAG is no longer a draft; refusing to change its files."
             exit 1
           }
-          gh release upload "$GITHUB_REF_NAME" lookout-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" lookout-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -122,11 +135,11 @@ jobs:
       - name: Upload
         run: |
           set -euo pipefail
-          [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
-            echo "::error::Release $GITHUB_REF_NAME is no longer a draft; refusing to change its files."
+          [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $TAG is no longer a draft; refusing to change its files."
             exit 1
           }
-          gh release upload "$GITHUB_REF_NAME" lookout-cli-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" lookout-cli-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -145,13 +158,13 @@ jobs:
       - name: Upload
         run: |
           set -euo pipefail
-          [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
-            echo "::error::Release $GITHUB_REF_NAME is no longer a draft; refusing to change its files."
+          [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $TAG is no longer a draft; refusing to change its files."
             exit 1
           }
-          v="$GITHUB_REF_NAME"; v="${v#v}"
+          v="$TAG"; v="${v#v}"
           for f in sbom cbom sbom-1.6; do cp "bom/$f.cdx.json" "lookout-$v.$f.cdx.json"; done
-          gh release upload "$GITHUB_REF_NAME" lookout-*.cdx.json --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" lookout-*.cdx.json --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -164,11 +177,33 @@ jobs:
       - name: SHA256SUMS for every release file
         run: |
           set -euo pipefail
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern 'lookout-*' --dir assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'lookout-*' --dir assets
           cd assets && sha256sum lookout-* > SHA256SUMS && cat SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # Here and not in publish.yml: a release published by this workflow's token starts no other workflow.
+  crates-io:
+    needs: publish
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: cargo publish
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::notice::No CARGO_REGISTRY_TOKEN secret: nothing was published."
+            exit 0
+          fi
+          cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
