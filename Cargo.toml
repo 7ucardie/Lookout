@@ -1,6 +1,6 @@
 [package]
 name = "patina-lookout"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Your other computers and clusters next to your Mac: processes, disks and findings over ssh, and Kubernetes (EKS, AKS, GKE) over kubectl, read only, many at once"
