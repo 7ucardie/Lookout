@@ -46,6 +46,8 @@ Or [build it yourself](#build). A tag `vX.Y.Z` that matches the version in Cargo
 the Release workflow runs CI, then builds both Mac archives and `lookout-cli` for Linux, and publishes
 them.
 
+A release can also be started from GitHub's Actions tab, on a phone too: Release › Run workflow, with the tag (it must match the version in Cargo.toml). The same run publishes `patina-lookout` to crates.io when the repository has the `CARGO_REGISTRY_TOKEN` secret.
+
 ## What it runs
 
 | Target | View | Command |
