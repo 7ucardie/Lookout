@@ -1351,17 +1351,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Lookout",
         opts,
         Box::new(|cc| {
-            Ok(Box::new(Window(App::new(
-                &cc.egui_ctx,
-                Arc::new(command::System::default()),
-                false,
-            ))))
+            Ok(Box::new(Window(
+                App::new(&cc.egui_ctx, Arc::new(command::System::default()), false),
+                Suite::default(),
+            )))
         }),
     )?;
     Ok(())
 }
 
-struct Window(App);
+/// The app as the only thing in its own window, with the way to the rest of the suite.
+struct Window(App, Suite);
+
+/// Whether the suite window is open, and the bundles found when it opened.
+#[derive(Default)]
+struct Suite {
+    open: bool,
+    found: Option<Vec<Option<std::path::PathBuf>>>,
+}
 
 impl eframe::App for Window {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1369,7 +1376,10 @@ impl eframe::App for Window {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::suite::strip(ui, &mut self.1.open);
         self.0.ui(ui);
+        let ctx = ui.ctx().clone();
+        crate::suite::window(&ctx, &mut self.1.open, "Lookout", &mut self.1.found);
     }
 }
 
