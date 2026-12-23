@@ -21,7 +21,7 @@ jobs:
       needed: ${{ steps.mac.outputs.needed }}
     steps:
       - id: mac
-        uses: 7ucardie/Patina/.github/actions/mac@6548aef09142f1de97825222b73ea712ad9307656b97ac5695e279009b311c4f # main
+        uses: 7ucardie/Patina/.github/actions/mac@9b8c4f88cc583329c1d6728d5dbc4d8b8008453f9d18e1ae008f404215df7599 # main
 
   check:
     needs: mac
@@ -30,7 +30,8 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.mac.outputs.needed == 'true' && '["macos-latest", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
     name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    # No Apple silicon free at GitHub: the second attempt takes an Intel Mac (Patina's scripts/macs.py).
+    runs-on: ${{ matrix.os == 'macos-latest' && github.workflow == 'CI' && github.run_attempt == 2 && 'macos-15-intel' || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
