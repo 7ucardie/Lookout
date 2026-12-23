@@ -9,11 +9,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # GitHub has few Macs free: CI asks for one only when it tells something new (Patina's scripts/macs.py).
+  mac:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.mac.outputs.needed }}
+    steps:
+      - id: mac
+        uses: 7ucardie/Patina/.github/actions/mac@6548aef09142f1de97825222b73ea712ad9307656b97ac5695e279009b311c4f # main
+
   check:
+    needs: mac
     strategy:
+      fail-fast: false # a Mac that never came must not cancel the others
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: ${{ fromJSON(needs.mac.outputs.needed == 'true' && '["macos-latest", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     steps:
