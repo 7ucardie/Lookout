@@ -11,6 +11,8 @@ pub enum Cloud {
     Google,
     Kubernetes,
     Stackit,
+    /// A computer over ssh.
+    Ssh,
     Unknown,
 }
 
@@ -19,6 +21,12 @@ pub enum Cloud {
 pub enum Layer {
     /// Not logged in, or the login expired: no permission was checked yet.
     Login,
+    /// ssh: the computer accepted none of the keys it was offered, or none was offered.
+    NoKey,
+    /// ssh: the agent has the key and would not sign with it: not approved, or locked.
+    AgentRefused,
+    /// ssh: the computer's own key is not the known one, or was never accepted.
+    HostKey,
     /// The user's or role's own permissions (IAM, Azure RBAC, Kubernetes RBAC).
     Identity,
     /// A rule over the whole organization, account or subscription, above the user's role.
@@ -54,9 +62,20 @@ impl Denied {
     pub fn title(&self) -> String {
         match self.layer {
             Layer::Login => format!("Not logged in ({})", cloud_name(self.cloud)),
+            Layer::NoKey => "No ssh key this computer accepts".into(),
+            Layer::AgentRefused => "Your ssh agent did not sign".into(),
+            Layer::HostKey => "This computer's host key is not trusted".into(),
             Layer::Unknown => format!("Refused by {}, without saying why", cloud_name(self.cloud)),
             _ => format!("Refused by {}", self.by),
         }
+    }
+
+    /// Asking again by itself would only show the user the agent's approval window over and over.
+    pub fn needs_the_user(&self) -> bool {
+        matches!(
+            self.layer,
+            Layer::NoKey | Layer::AgentRefused | Layer::HostKey
+        )
     }
 
     /// What it means for the user, and who can change it.
@@ -64,6 +83,15 @@ impl Denied {
         match self.layer {
             Layer::Login => {
                 "The tool has no valid login for this target. Log in again in a terminal (aws sso login, az login, gcloud auth login, stackit auth login), then look again."
+            }
+            Layer::NoKey => {
+                "The computer took none of the keys ssh offered. With a password manager as agent: is it unlocked, and does ~/.ssh/config name it (IdentityAgent)? An app does not see an SSH_AUTH_SOCK set in a shell profile. Try ssh to this host in a terminal, then Refresh; Lookout does not ask again by itself."
+            }
+            Layer::AgentRefused => {
+                "The agent has the key but did not use it: the request was not approved, or the agent or password manager is locked. Unlock it, then Refresh and approve; Lookout does not ask again by itself."
+            }
+            Layer::HostKey => {
+                "ssh does not know this computer's key, or it changed. Check that it is the right computer, then log in once with ssh in a terminal to accept it. A changed key you did not expect can mean someone is in between."
             }
             Layer::Identity => {
                 "Your own role or user lacks this permission. Whoever manages access for this account, project or cluster can grant it."
@@ -97,6 +125,7 @@ pub fn cloud_name(c: Cloud) -> &'static str {
         Cloud::Google => "Google Cloud",
         Cloud::Kubernetes => "the cluster",
         Cloud::Stackit => "STACKIT",
+        Cloud::Ssh => "ssh",
         Cloud::Unknown => "the target",
     }
 }
@@ -131,7 +160,8 @@ fn between(text: &str, start: &str, ends: &[&str]) -> Option<String> {
 
 /// Reads an error a tool printed. None when it is not a refusal at all (a typo, a timeout).
 pub fn explain(err: &str) -> Option<Denied> {
-    aws(err)
+    ssh(err)
+        .or_else(|| aws(err))
         .or_else(|| azure(err))
         .or_else(|| google(err))
         .or_else(|| kubernetes(err))
@@ -325,6 +355,21 @@ fn stackit(err: &str) -> Option<Denied> {
     None
 }
 
+/// ssh's own words, before anything ran on the computer.
+fn ssh(err: &str) -> Option<Denied> {
+    let layer = if err.contains("Host key verification failed") {
+        Layer::HostKey
+    } else if !err.contains("Permission denied (") {
+        // The remote side's "Permission denied" names no login methods.
+        return None;
+    } else if err.contains("agent refused operation") {
+        Layer::AgentRefused
+    } else {
+        Layer::NoKey
+    };
+    Some(new(Cloud::Ssh, layer, "ssh"))
+}
+
 fn generic(err: &str) -> Option<Denied> {
     let lower = err.to_lowercase();
     (lower.contains("403") || lower.contains("forbidden") || lower.contains("permission denied"))
@@ -455,6 +500,24 @@ mod tests {
                 .layer,
             Layer::Login
         );
+    }
+
+    /// As OpenSSH 9.6 printed them, against a server of its own on 25 December 2026.
+    #[test]
+    fn ssh_tells_a_missing_key_from_an_agent_that_refused() {
+        let layer = |e: &str| explain(e).map(|d| d.layer);
+        assert_eq!(
+            layer("root@192.0.2.7: Permission denied (publickey)."),
+            Some(Layer::NoKey)
+        );
+        let refused = "sign_and_send_pubkey: signing failed for ED25519 \"laptop key\" from agent: agent refused operation\nroot@192.0.2.7: Permission denied (publickey).";
+        assert_eq!(layer(refused), Some(Layer::AgentRefused));
+        assert_eq!(layer("Host key verification failed."), Some(Layer::HostKey));
+        // Something on the computer refused: ssh itself was fine.
+        let remote = explain("sh: 1: /opt/tool: Permission denied").unwrap();
+        assert_eq!(remote.layer, Layer::Unknown);
+        assert!(!remote.needs_the_user());
+        assert!(explain(refused).unwrap().needs_the_user());
     }
 
     #[test]

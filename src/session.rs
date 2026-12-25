@@ -125,11 +125,13 @@ impl Session {
                 {
                     views.push(f);
                 }
+                let mut hold = false;
                 for view in views {
                     if s.load(Ordering::Relaxed) {
                         break;
                     }
                     let result = fetch(&target, view, run.as_ref(), unix_now());
+                    hold = matches!(&result, Err(p) if p.denied.as_ref().is_some_and(|d| d.needs_the_user()));
                     if tx
                         .send(Msg::Got {
                             target: target.name.clone(),
@@ -141,9 +143,12 @@ impl Session {
                         return;
                     }
                     wake();
+                    if hold {
+                        break;
+                    }
                 }
                 let start = Instant::now();
-                while start.elapsed() < every
+                while (hold || start.elapsed() < every)
                     && !s.load(Ordering::Relaxed)
                     && !p.load(Ordering::Relaxed)
                 {
@@ -254,6 +259,26 @@ mod tests {
         let p = fetch(&kube(), View::Pods, &NoKubectl, 0).unwrap_err();
         assert_eq!(p.missing_here.as_deref(), Some("kubectl"));
         assert_eq!(p.text, "kubectl is not installed on this Mac");
+    }
+
+    #[test]
+    fn a_refused_key_is_not_asked_for_again_by_itself() {
+        let fake = Arc::new(Fake(
+            Mutex::new(vec![]),
+            Err("me@devbox: Permission denied (publickey).".into()),
+        ));
+        let (tx, rx) = channel();
+        let s = Session::start(ssh(), fake.clone(), tx, || {}, Duration::from_millis(50));
+        let asked = || fake.0.lock().unwrap().len();
+        let wait = Duration::from_secs(3);
+        rx.recv_timeout(wait).unwrap();
+        s.want(&[View::Processes, View::Disk]);
+        rx.recv_timeout(wait).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(asked(), 2, "one approval window, not one per view and turn");
+        s.refresh();
+        rx.recv_timeout(wait).unwrap();
+        assert_eq!(asked(), 3);
     }
 
     #[test]
