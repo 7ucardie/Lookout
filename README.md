@@ -93,6 +93,25 @@ cargo install --git https://github.com/7ucardie/Scout --bin scout-cli
 Or without Rust on the server: each app's release has `<app>-cli-<version>-linux-amd64.tar.gz` and
 `-arm64.tar.gz`; unpack them into `~/.local/bin`.
 
+## Keys in 1Password or another password manager
+
+Lookout runs your own `ssh`, so a password manager that is an ssh agent works without anything in
+Lookout. For [1Password](https://developer.1password.com/docs/ssh/get-started), turn on its SSH agent
+(Settings › Developer) and name it in `~/.ssh/config`:
+
+```text
+Host *
+  IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+```
+
+Use the file, not `SSH_AUTH_SOCK` in a shell profile: an app started from Finder does not read that. Test
+it in a terminal with `ssh -o BatchMode=yes <host> true`; if that says nothing, Lookout gets in too.
+
+1Password asks you to approve the first use. You have a minute; after a refusal, or when it is locked,
+Lookout says so and does not ask again until you choose Refresh. One connection per computer is shared and
+kept for a minute after its last use, so not every look asks. Logging in with only a password is not
+supported: Lookout touches no secret.
+
 ## The list
 
 Kept in `~/Library/Application Support/Lookout/targets` on macOS (`~/.config/lookout/targets` on

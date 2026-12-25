@@ -49,7 +49,9 @@ ones.
 - A refusal is explained by `denied::explain`: which layer refused (the user's role, an
   organization rule such as an AWS SCP, an Azure Policy or deny assignment, a Google Cloud org policy
   or VPC Service Controls perimeter, a permissions boundary, the cluster's RBAC) and who can change it.
-  When the message does not say, it says so; never guess a layer.
+  When the message does not say, it says so; never guess a layer. After a refusal by ssh itself (no key, the
+  agent, the host key) a session waits for the user (`Denied::needs_the_user`): each try can open an
+  approval window of a password manager.
 - The right-click menu of a target, the Target menu and the buttons above the view come from
   `item_actions`. An action is a line there.
 - Embedded it never sets visuals; Patina owns the look. `App::embedded`, `logic`, `ui`, `menus`,
