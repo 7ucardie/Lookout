@@ -2367,7 +2367,7 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "patina-lookout"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "eframe",
  "egui_extras",
