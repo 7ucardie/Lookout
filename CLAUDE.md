@@ -26,6 +26,10 @@ ones.
 
 ## Rules
 
+- Code by [ponytail](https://github.com/DietrichGebert/ponytail): the smallest change that fully solves the task.
+  In this order: leave it out, reuse what is here, std or macOS itself, a crate already in Cargo.toml, and only
+  then new code. No new dependency for a few lines, no option or abstraction nobody asked for; deleting beats
+  adding. Never cut checks on input from outside, errors that would lose data, security, accessibility or tests.
 - Lookout only reads. The command lines are fixed in `views::argv` and `ecs::fetch`: the suite's CLIs
   over ssh (never `--args`), `kubectl get` and `aws ecs list-*`/`describe-*`. `command::kubectl_argv`
   refuses every verb but `get` and `top`, and `command::aws_argv` every operation but `list-*` and
