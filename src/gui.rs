@@ -137,7 +137,6 @@ impl Add {
 }
 
 pub struct App {
-    embedded: bool,
     run: Arc<dyn Run>,
     targets: Vec<Target>,
     bad_lines: Vec<String>,
@@ -169,14 +168,13 @@ pub struct App {
 impl App {
     /// For use inside another window (the Patina suite).
     pub fn embedded(ctx: &egui::Context) -> Self {
-        Self::new(ctx, Arc::new(command::System::default()), true)
+        Self::new(ctx, Arc::new(command::System::default()))
     }
 
-    pub fn new(ctx: &egui::Context, run: Arc<dyn Run>, embedded: bool) -> Self {
+    pub fn new(ctx: &egui::Context, run: Arc<dyn Run>) -> Self {
         let (targets, bad_lines) = targets::load();
         let (tx, rx) = channel();
         App {
-            embedded,
             run,
             selection: targets
                 .first()
@@ -1348,7 +1346,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         opts,
         Box::new(|cc| {
             Ok(Box::new(Window(
-                App::new(&cc.egui_ctx, Arc::new(command::System::default()), false),
+                App::new(&cc.egui_ctx, Arc::new(command::System::default())),
                 Suite::default(),
             )))
         }),
@@ -1391,7 +1389,7 @@ mod tests {
     }
 
     fn app() -> App {
-        let mut a = App::new(&egui::Context::default(), Arc::new(Never), true);
+        let mut a = App::new(&egui::Context::default(), Arc::new(Never));
         a.targets = vec![
             Target {
                 name: "devbox".into(),
