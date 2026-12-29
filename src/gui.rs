@@ -276,7 +276,7 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Err(e) = targets::save(&self.targets) {
+        if let Err(e) = targets::save(&self.targets, &self.bad_lines) {
             self.note = Some(format!("Could not save the list: {e}"));
         }
     }

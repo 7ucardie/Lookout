@@ -8,7 +8,7 @@
 //! shop = ecs shop profile prod region eu-west-1
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A cloud whose own CLI lists what runs there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,19 +350,51 @@ pub fn load() -> (Vec<Target>, Vec<String>) {
     }
 }
 
-pub fn save(targets: &[Target]) -> Result<(), String> {
-    let file = file().ok_or("no home folder")?;
+/// `bad` are the lines `load` could not read: they go back in, so a typo can still be repaired.
+pub fn save(targets: &[Target], bad: &[String]) -> Result<(), String> {
+    save_to(&file().ok_or("no home folder")?, targets, bad)
+}
+
+fn save_to(file: &Path, targets: &[Target], bad: &[String]) -> Result<(), String> {
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    // A list that is there and could not be read was shown as empty: never write over it.
+    if let Err(e) = std::fs::read_to_string(file)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("{}: {e}", file.display()));
+    }
+    let mut text = render(targets);
+    for line in bad {
+        text.push_str(line);
+        text.push('\n');
+    }
     let tmp = file.with_extension("new");
-    std::fs::write(&tmp, render(targets)).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_keeps_the_lines_it_could_not_read() {
+        let dir = std::env::temp_dir().join(format!("lookout-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("targets");
+        let (targets, bad) = parse("devbox = ssh devbox\nweb = shh web\n");
+        assert_eq!((targets.len(), bad.len()), (1, 1));
+        save_to(&file, &targets, &bad).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(parse(&text), (targets.clone(), bad.clone()));
+        assert!(text.contains("web = shh web\n"));
+        std::fs::write(&file, b"\xff").unwrap();
+        assert!(save_to(&file, &targets, &bad).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"\xff");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn ssh(name: &str, host: &str, via: Option<&str>) -> Target {
         Target {
