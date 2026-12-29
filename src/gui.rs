@@ -218,10 +218,6 @@ impl App {
         self.query = text.to_string();
     }
 
-    pub fn is_embedded(&self) -> bool {
-        self.embedded
-    }
-
     fn target(&self, name: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.name == name)
     }
